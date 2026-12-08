@@ -1,0 +1,1902 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index fb748e1..a9083b7 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -6,6 +6,23 @@ Python tests: 213 passing (was 151). New test files:
+ `test_functions_in_sync.py`. The Firestore rules tests were extended
+ (`tests/rules/firestore.rules.test.js`) but **not run** (no emulator available).
+ 
++## Expected-value matching + reliability score (fixes 4 and 5)
++- `cycle_arbitration.py`: `cycle_value = sum(w) * P - 0.1 * L * (1 - P)`,
++  P = product of (1 - p_i). Used as the ILP objective and the greedy sort key
++  when `select_cycles(node_p=...)` is given; cycles with value <= 0 are never
++  proposed; `cycle_ok` removes cycles from the pool (probation). Without
++  `node_p` behaviour is unchanged.
++- `reliability.py` (new): score 0-100 in backend-only `reliability/{uid}`;
++  p(score) curve; probation rule; +5 completed, -3 early decline, -10
++  confirm-then-decline, -3 expired without confirming, +1/week up to 80.
++  Each finished match is scored once (`penaltiesApplied`, same transaction).
++- `firestore_bridge.py`: scores read before matching (`SWAP_RELIABILITY=off`
++  disables; a read failure falls back to plain weights); scoring runs in
++  `housekeeping` after expiry; new matches get `penaltiesApplied: false`.
++- `firestore.rules`: explicit deny for `reliability/*` (+ rules tests, not run).
++- New tests: `test_expected_value.py`, `test_reliability.py`,
++  `test_reliability_wiring.py`.
++
+ ## Matching engine
+ - `cycle_arbitration.py`: enumerate once, user->cycle index, own bounded
+   enumerator, SCC trim + top-k pruning, cycle cap, optional ILP, egalitarian
+diff --git a/cycle_arbitration.py b/cycle_arbitration.py
+index ef33d07..8778567 100644
+--- a/cycle_arbitration.py
++++ b/cycle_arbitration.py
+@@ -69,6 +69,34 @@ def egalitarian_score(G, cycle):
+     return min(G[u][v]["weight"] for u, v in _edges(cycle))
+ 
+ 
++def cycle_success_prob(cycle, node_p, default_p=0.0):
++    """P(every member follows through) = product of (1 - p_i), where p_i is
++    that user's no-show probability."""
++    prob = 1.0
++    for u in cycle:
++        prob *= 1.0 - min(max(node_p.get(u, default_p), 0.0), 1.0)
++    return prob
++
++
++def cycle_value(G, cycle, node_p=None, default_p=0.0, length_penalty=0.10):
++    """
++    Expected value of proposing a cycle:
++
++        value = sum(w) * P  -  length_penalty * L * (1 - P)
++
++    with P = cycle_success_prob. The first term is the utility we actually
++    expect to realise; the second charges for the L members' time and
++    goodwill that are burned when the cycle collapses. With no node_p this
++    is exactly cycle_weight, so callers that do not know about reliability
++    behave as before. A cycle whose value is <= 0 is not worth proposing.
++    """
++    total = cycle_weight(G, cycle)
++    if not node_p and default_p <= 0.0:
++        return total
++    prob = cycle_success_prob(cycle, node_p or {}, default_p)
++    return total * prob - length_penalty * len(cycle) * (1.0 - prob)
++
++
+ def enumerate_cycles(G, max_len=4, max_cycles=None):
+     """
+     All simple directed cycles with 2 <= length <= max_len.
+@@ -181,11 +209,14 @@ def prune_graph(G, max_out_degree):
+     return trim_to_sccs(H)
+ 
+ 
+-def _rank_key(G, cycle):
+-    # Highest utility first; ties go to the fairer cycle (egalitarian score),
+-    # then deterministically by member ids.
++def _rank_key(G, cycle, value=None):
++    # Highest value first (utility, or expected value when reliability is in
++    # play); ties go to the fairer cycle (egalitarian score), then
++    # deterministically by member ids.
++    if value is None:
++        value = cycle_weight(G, cycle)
+     return (
+-        -round(cycle_weight(G, cycle), 9),
++        -round(value, 9),
+         -round(egalitarian_score(G, cycle), 9),
+         tuple(sorted(cycle)),
+     )
+@@ -195,9 +226,12 @@ def _rank_key(G, cycle):
+ # Selection
+ # ------------------------------------------------------------------
+ 
+-def _ilp_pack(G, pool):
+-    """Exact max-weight set packing over an already-enumerated pool, or None
+-    if PuLP is missing / the pool is too large / the solver fails."""
++def _ilp_pack(G, pool, value_fn=None):
++    """Exact max-value set packing over an already-enumerated pool, or None
++    if PuLP is missing / the pool is too large / the solver fails.
++    value_fn(cycle) defaults to cycle_weight(G, cycle)."""
++    if value_fn is None:
++        value_fn = lambda c: cycle_weight(G, c)
+     if not pool or len(pool) > ILP_MAX_POOL:
+         return None
+     try:
+@@ -207,7 +241,7 @@ def _ilp_pack(G, pool):
+     try:
+         prob = pulp.LpProblem("CYCLE_PACK", pulp.LpMaximize)
+         x = [pulp.LpVariable(f"x_{i}", cat="Binary") for i in range(len(pool))]
+-        prob += pulp.lpSum(cycle_weight(G, c) * x[i] for i, c in enumerate(pool))
++        prob += pulp.lpSum(value_fn(c) * x[i] for i, c in enumerate(pool))
+         by_node = defaultdict(list)
+         for i, c in enumerate(pool):
+             for u in c:
+@@ -232,6 +266,10 @@ def select_cycles(
+     max_cycles=None,
+     solver="greedy",
+     stats=None,
++    node_p=None,
++    default_p=0.0,
++    length_penalty=0.10,
++    cycle_ok=None,
+ ):
+     """
+     Bounded Greedy Cycle Cover with optional AI arbitration.
+@@ -253,6 +291,12 @@ def select_cycles(
+             over the same pool; no arbitration; falls back to greedy if the
+             pool is too large or PuLP is unavailable).
+     stats: optional dict, filled with cycles_enumerated, truncated, edges_used.
++    node_p: {user_id: no-show probability}. When given, cycles are scored by
++            cycle_value (expected value) instead of the plain weight sum, for
++            the exact solver AND the greedy sort; cycles with value <= 0 are
++            never proposed. Users missing from node_p get default_p.
++    cycle_ok: optional callable(cycle) -> bool; cycles it rejects are removed
++              from the pool (used for probation rules).
+ 
+     Returns (cycles, remaining_users, decisions) where decisions maps
+     frozenset(cycle members) -> details of the AI decision for that cycle.
+@@ -276,30 +320,44 @@ def select_cycles(
+             f"max_out_degree to keep the search complete."
+         )
+ 
++    use_ev = bool(node_p) or default_p > 0.0
++
++    def value(c):
++        if use_ev:
++            return cycle_value(G, c, node_p, default_p, length_penalty)
++        return cycle_weight(G, c)
++
++    if cycle_ok is not None:
++        pool = [c for c in pool if cycle_ok(c)]
++    if use_ev:
++        pool = [c for c in pool if value(c) > 1e-9]
++
+     remaining = set(G.nodes())
+ 
+     # "auto" = exact packing when no AI arbiter is in play, greedy otherwise.
+     if solver in ("ilp", "auto") and arbiter is None:
+-        packed = _ilp_pack(G, pool)
++        packed = _ilp_pack(G, pool, value)
+         if packed is not None:
+             # CBC stops at its time limit with its best incumbent, which is
+             # not guaranteed to beat greedy; never return something worse.
+             greedy, _, _ = select_cycles(
+                 G, max_len, solver="greedy", log=lambda *a: None,
+                 max_out_degree=max_out_degree, max_cycles=max_cycles,
++                node_p=node_p, default_p=default_p,
++                length_penalty=length_penalty, cycle_ok=cycle_ok,
+             )
+-            if sum(cycle_weight(G, c) for c in greedy) > sum(
+-                cycle_weight(G, c) for c in packed
++            if sum(value(c) for c in greedy) > sum(
++                value(c) for c in packed
+             ) + 1e-9:
+                 packed = greedy
+-            packed.sort(key=lambda c: _rank_key(G, c))
++            packed.sort(key=lambda c: _rank_key(G, c, value(c)))
+             for c in packed:
+                 remaining -= set(c)
+             return packed, remaining, decisions
+         log("    ILP unavailable or pool too large; using greedy.")
+ 
+-    ranked = sorted(pool, key=lambda c: _rank_key(G, c))
+-    weights = [cycle_weight(G, c) for c in ranked]
++    ranked = sorted(pool, key=lambda c: _rank_key(G, c, value(c)))
++    weights = [value(c) for c in ranked]
+     members = [set(c) for c in ranked]
+     alive = [True] * len(ranked)
+     by_user = defaultdict(list)
+diff --git a/firestore.rules b/firestore.rules
+index 8f35bd7..497b060 100644
+--- a/firestore.rules
++++ b/firestore.rules
+@@ -174,6 +174,16 @@ service cloud.firestore {
+       allow update, delete: if false;
+     }
+ 
++    // =========================
++    // RELIABILITY SCORES
++    // Written and read only by the trusted backend (Admin SDK bypasses
++    // rules). No client may read, list or write them: seeing or editing a
++    // score would let people game the matcher.
++    // =========================
++    match /reliability/{userId} {
++      allow read, write: if false;
++    }
++
+     // =========================
+     // USERS
+     // =========================
+diff --git a/firestore_bridge.py b/firestore_bridge.py
+index b545f24..debb1b0 100644
+--- a/firestore_bridge.py
++++ b/firestore_bridge.py
+@@ -21,8 +21,20 @@ from bgcc_prototype import (
+     find_cycles,
+ )
+ 
+-from matching_config import DEFAULT_WEIGHTS, engine_from_env, weights_from_env
++from matching_config import (
++    DEFAULT_RELIABILITY,
++    DEFAULT_WEIGHTS,
++    engine_from_env,
++    weights_from_env,
++)
++from reliability import (
++    fetch_scores,
++    make_cycle_ok,
++    node_probabilities,
++    process_match_outcomes,
++)
+ from cycle_arbitration import (
++    cycle_value,
+     edge_tiebreak,
+     build_context,
+     build_labels,
+@@ -1632,6 +1644,10 @@ def save_matches(
+ 
+             "status": "pending",
+ 
++            # Backend-only (rules stop clients from touching it): lets
++            # reliability.process_match_outcomes score this match once.
++            "penaltiesApplied": False,
++
+             "exchanges": [
+                 {
+                     "fromUser": cycle[i],
+@@ -2112,7 +2128,13 @@ def sync_listing_statuses(db):
+ def housekeeping(db):
+     """Run before every matching pass. Never blocks matching."""
+ 
+-    for step in (expire_stale_matches, sync_listing_statuses):
++    # Order matters: expire first, so the matches that just expired are
++    # scored for reliability in the same pass.
++    for step in (
++        expire_stale_matches,
++        process_match_outcomes,
++        sync_listing_statuses,
++    ):
+         try:
+             step(db)
+         except Exception as exc:
+@@ -2319,6 +2341,35 @@ def _run_matching_once(
+     engine = engine_from_env()
+     match_stats = {}
+ 
++    # Reliability: score every user in the graph, turn it into a no-show
++    # probability, and let select_cycles maximise EXPECTED value. Set
++    # SWAP_RELIABILITY=off to go back to plain weight sums. If the score
++    # read fails we also fall back, rather than guess.
++    node_p = None
++    cycle_ok = None
++    if os.getenv("SWAP_RELIABILITY", "on").strip().lower() not in (
++        "off", "0", "false", "no"
++    ):
++        try:
++            scores = fetch_scores(
++                db, list(graph.nodes()), persist=not dry_run
++            )
++            node_p = node_probabilities(scores)
++            cycle_ok = make_cycle_ok(scores)
++            on_probation = sum(
++                1 for sc in scores.values()
++                if sc < DEFAULT_RELIABILITY.probation_below
++            )
++            print(
++                f"    Reliability scores loaded for {len(scores)} user(s); "
++                f"{on_probation} on probation."
++            )
++        except Exception as exc:
++            print(
++                f"    WARNING: reliability scores unavailable ({exc}); "
++                "using plain weights."
++            )
++
+     matched_cycles, _unmatched_users, ai_decisions = select_cycles(
+         graph,
+         max_len=max_cycle_length,
+@@ -2328,6 +2379,9 @@ def _run_matching_once(
+         max_cycles=engine.max_cycles,
+         solver=engine.solver,
+         stats=match_stats,
++        node_p=node_p,
++        length_penalty=DEFAULT_RELIABILITY.length_penalty,
++        cycle_ok=cycle_ok,
+     )
+ 
+     # Cycles are enumerated once, inside select_cycles; reuse its count
+@@ -2361,6 +2415,11 @@ def _run_matching_once(
+             print(
+                 f"      Weight: {cycle_weight(graph, cycle):.2f} | "
+                 f"Egalitarian: {egalitarian_score(graph, cycle):.2f}"
++                + (
++                    f" | Expected value: "
++                    f"{cycle_value(graph, cycle, node_p, 0.0, DEFAULT_RELIABILITY.length_penalty):.2f}"
++                    if node_p else ""
++                )
+             )
+ 
+     else:
+diff --git a/firestore_schema.md b/firestore_schema.md
+index 5cba077..5775763 100644
+--- a/firestore_schema.md
++++ b/firestore_schema.md
+@@ -39,8 +39,19 @@
+ | `algorithm` | Matching algorithm used (e.g. BGCC) |
+ | `status` | `pending` → `confirmed` → `completed`; or `declined` (a member said no) or `expired` (set by the backend) |
+ | `createdAt` | Timestamp |
++| `penaltiesApplied` | Backend-only. `false` when the match is created; set to `true` (with `penaltiesAppliedAt`) in the same transaction that scores its outcome for `reliability`. Matches without the field are never scored. |
+ | `expiresAt` | Deadline for a `pending` match (`MATCH_TTL_HOURS`, default 72). Past it, clients can no longer confirm or decline, and the backend sets `expired`, freeing everyone for the next run |
+ 
++## `reliability/{uid}` (backend only)
++| Field | Description |
++|---|---|
++| `score` | 0-100, new accounts start at 70. Feeds the no-show probability `p = 0.04 + 0.60 * ((100 - score) / 100) ^ 0.7` and the probation rule (score < 40: only 2-cycles with partners >= 80) |
++| `lastWeeklyAt` | Start of the current passive-recovery week (+1 per full week, only up to 80) |
++| `completed`, `earlyDeclines`, `flakes`, `ghosts` | Counters behind the score |
++| `createdAt`, `updatedAt` | Timestamps |
++
++Score changes: completed swap +5; declined a pending match -3; confirmed and then declined -10; let a pending match expire without confirming -3. Clients have no access (see `firestore.rules`).
++
+ ## `users/{uid}`
+ | Field | Description |
+ |---|---|
+diff --git a/functions/cycle_arbitration.py b/functions/cycle_arbitration.py
+index ef33d07..8778567 100644
+--- a/functions/cycle_arbitration.py
++++ b/functions/cycle_arbitration.py
+@@ -69,6 +69,34 @@ def egalitarian_score(G, cycle):
+     return min(G[u][v]["weight"] for u, v in _edges(cycle))
+ 
+ 
++def cycle_success_prob(cycle, node_p, default_p=0.0):
++    """P(every member follows through) = product of (1 - p_i), where p_i is
++    that user's no-show probability."""
++    prob = 1.0
++    for u in cycle:
++        prob *= 1.0 - min(max(node_p.get(u, default_p), 0.0), 1.0)
++    return prob
++
++
++def cycle_value(G, cycle, node_p=None, default_p=0.0, length_penalty=0.10):
++    """
++    Expected value of proposing a cycle:
++
++        value = sum(w) * P  -  length_penalty * L * (1 - P)
++
++    with P = cycle_success_prob. The first term is the utility we actually
++    expect to realise; the second charges for the L members' time and
++    goodwill that are burned when the cycle collapses. With no node_p this
++    is exactly cycle_weight, so callers that do not know about reliability
++    behave as before. A cycle whose value is <= 0 is not worth proposing.
++    """
++    total = cycle_weight(G, cycle)
++    if not node_p and default_p <= 0.0:
++        return total
++    prob = cycle_success_prob(cycle, node_p or {}, default_p)
++    return total * prob - length_penalty * len(cycle) * (1.0 - prob)
++
++
+ def enumerate_cycles(G, max_len=4, max_cycles=None):
+     """
+     All simple directed cycles with 2 <= length <= max_len.
+@@ -181,11 +209,14 @@ def prune_graph(G, max_out_degree):
+     return trim_to_sccs(H)
+ 
+ 
+-def _rank_key(G, cycle):
+-    # Highest utility first; ties go to the fairer cycle (egalitarian score),
+-    # then deterministically by member ids.
++def _rank_key(G, cycle, value=None):
++    # Highest value first (utility, or expected value when reliability is in
++    # play); ties go to the fairer cycle (egalitarian score), then
++    # deterministically by member ids.
++    if value is None:
++        value = cycle_weight(G, cycle)
+     return (
+-        -round(cycle_weight(G, cycle), 9),
++        -round(value, 9),
+         -round(egalitarian_score(G, cycle), 9),
+         tuple(sorted(cycle)),
+     )
+@@ -195,9 +226,12 @@ def _rank_key(G, cycle):
+ # Selection
+ # ------------------------------------------------------------------
+ 
+-def _ilp_pack(G, pool):
+-    """Exact max-weight set packing over an already-enumerated pool, or None
+-    if PuLP is missing / the pool is too large / the solver fails."""
++def _ilp_pack(G, pool, value_fn=None):
++    """Exact max-value set packing over an already-enumerated pool, or None
++    if PuLP is missing / the pool is too large / the solver fails.
++    value_fn(cycle) defaults to cycle_weight(G, cycle)."""
++    if value_fn is None:
++        value_fn = lambda c: cycle_weight(G, c)
+     if not pool or len(pool) > ILP_MAX_POOL:
+         return None
+     try:
+@@ -207,7 +241,7 @@ def _ilp_pack(G, pool):
+     try:
+         prob = pulp.LpProblem("CYCLE_PACK", pulp.LpMaximize)
+         x = [pulp.LpVariable(f"x_{i}", cat="Binary") for i in range(len(pool))]
+-        prob += pulp.lpSum(cycle_weight(G, c) * x[i] for i, c in enumerate(pool))
++        prob += pulp.lpSum(value_fn(c) * x[i] for i, c in enumerate(pool))
+         by_node = defaultdict(list)
+         for i, c in enumerate(pool):
+             for u in c:
+@@ -232,6 +266,10 @@ def select_cycles(
+     max_cycles=None,
+     solver="greedy",
+     stats=None,
++    node_p=None,
++    default_p=0.0,
++    length_penalty=0.10,
++    cycle_ok=None,
+ ):
+     """
+     Bounded Greedy Cycle Cover with optional AI arbitration.
+@@ -253,6 +291,12 @@ def select_cycles(
+             over the same pool; no arbitration; falls back to greedy if the
+             pool is too large or PuLP is unavailable).
+     stats: optional dict, filled with cycles_enumerated, truncated, edges_used.
++    node_p: {user_id: no-show probability}. When given, cycles are scored by
++            cycle_value (expected value) instead of the plain weight sum, for
++            the exact solver AND the greedy sort; cycles with value <= 0 are
++            never proposed. Users missing from node_p get default_p.
++    cycle_ok: optional callable(cycle) -> bool; cycles it rejects are removed
++              from the pool (used for probation rules).
+ 
+     Returns (cycles, remaining_users, decisions) where decisions maps
+     frozenset(cycle members) -> details of the AI decision for that cycle.
+@@ -276,30 +320,44 @@ def select_cycles(
+             f"max_out_degree to keep the search complete."
+         )
+ 
++    use_ev = bool(node_p) or default_p > 0.0
++
++    def value(c):
++        if use_ev:
++            return cycle_value(G, c, node_p, default_p, length_penalty)
++        return cycle_weight(G, c)
++
++    if cycle_ok is not None:
++        pool = [c for c in pool if cycle_ok(c)]
++    if use_ev:
++        pool = [c for c in pool if value(c) > 1e-9]
++
+     remaining = set(G.nodes())
+ 
+     # "auto" = exact packing when no AI arbiter is in play, greedy otherwise.
+     if solver in ("ilp", "auto") and arbiter is None:
+-        packed = _ilp_pack(G, pool)
++        packed = _ilp_pack(G, pool, value)
+         if packed is not None:
+             # CBC stops at its time limit with its best incumbent, which is
+             # not guaranteed to beat greedy; never return something worse.
+             greedy, _, _ = select_cycles(
+                 G, max_len, solver="greedy", log=lambda *a: None,
+                 max_out_degree=max_out_degree, max_cycles=max_cycles,
++                node_p=node_p, default_p=default_p,
++                length_penalty=length_penalty, cycle_ok=cycle_ok,
+             )
+-            if sum(cycle_weight(G, c) for c in greedy) > sum(
+-                cycle_weight(G, c) for c in packed
++            if sum(value(c) for c in greedy) > sum(
++                value(c) for c in packed
+             ) + 1e-9:
+                 packed = greedy
+-            packed.sort(key=lambda c: _rank_key(G, c))
++            packed.sort(key=lambda c: _rank_key(G, c, value(c)))
+             for c in packed:
+                 remaining -= set(c)
+             return packed, remaining, decisions
+         log("    ILP unavailable or pool too large; using greedy.")
+ 
+-    ranked = sorted(pool, key=lambda c: _rank_key(G, c))
+-    weights = [cycle_weight(G, c) for c in ranked]
++    ranked = sorted(pool, key=lambda c: _rank_key(G, c, value(c)))
++    weights = [value(c) for c in ranked]
+     members = [set(c) for c in ranked]
+     alive = [True] * len(ranked)
+     by_user = defaultdict(list)
+diff --git a/functions/firestore_bridge.py b/functions/firestore_bridge.py
+index b545f24..debb1b0 100644
+--- a/functions/firestore_bridge.py
++++ b/functions/firestore_bridge.py
+@@ -21,8 +21,20 @@ from bgcc_prototype import (
+     find_cycles,
+ )
+ 
+-from matching_config import DEFAULT_WEIGHTS, engine_from_env, weights_from_env
++from matching_config import (
++    DEFAULT_RELIABILITY,
++    DEFAULT_WEIGHTS,
++    engine_from_env,
++    weights_from_env,
++)
++from reliability import (
++    fetch_scores,
++    make_cycle_ok,
++    node_probabilities,
++    process_match_outcomes,
++)
+ from cycle_arbitration import (
++    cycle_value,
+     edge_tiebreak,
+     build_context,
+     build_labels,
+@@ -1632,6 +1644,10 @@ def save_matches(
+ 
+             "status": "pending",
+ 
++            # Backend-only (rules stop clients from touching it): lets
++            # reliability.process_match_outcomes score this match once.
++            "penaltiesApplied": False,
++
+             "exchanges": [
+                 {
+                     "fromUser": cycle[i],
+@@ -2112,7 +2128,13 @@ def sync_listing_statuses(db):
+ def housekeeping(db):
+     """Run before every matching pass. Never blocks matching."""
+ 
+-    for step in (expire_stale_matches, sync_listing_statuses):
++    # Order matters: expire first, so the matches that just expired are
++    # scored for reliability in the same pass.
++    for step in (
++        expire_stale_matches,
++        process_match_outcomes,
++        sync_listing_statuses,
++    ):
+         try:
+             step(db)
+         except Exception as exc:
+@@ -2319,6 +2341,35 @@ def _run_matching_once(
+     engine = engine_from_env()
+     match_stats = {}
+ 
++    # Reliability: score every user in the graph, turn it into a no-show
++    # probability, and let select_cycles maximise EXPECTED value. Set
++    # SWAP_RELIABILITY=off to go back to plain weight sums. If the score
++    # read fails we also fall back, rather than guess.
++    node_p = None
++    cycle_ok = None
++    if os.getenv("SWAP_RELIABILITY", "on").strip().lower() not in (
++        "off", "0", "false", "no"
++    ):
++        try:
++            scores = fetch_scores(
++                db, list(graph.nodes()), persist=not dry_run
++            )
++            node_p = node_probabilities(scores)
++            cycle_ok = make_cycle_ok(scores)
++            on_probation = sum(
++                1 for sc in scores.values()
++                if sc < DEFAULT_RELIABILITY.probation_below
++            )
++            print(
++                f"    Reliability scores loaded for {len(scores)} user(s); "
++                f"{on_probation} on probation."
++            )
++        except Exception as exc:
++            print(
++                f"    WARNING: reliability scores unavailable ({exc}); "
++                "using plain weights."
++            )
++
+     matched_cycles, _unmatched_users, ai_decisions = select_cycles(
+         graph,
+         max_len=max_cycle_length,
+@@ -2328,6 +2379,9 @@ def _run_matching_once(
+         max_cycles=engine.max_cycles,
+         solver=engine.solver,
+         stats=match_stats,
++        node_p=node_p,
++        length_penalty=DEFAULT_RELIABILITY.length_penalty,
++        cycle_ok=cycle_ok,
+     )
+ 
+     # Cycles are enumerated once, inside select_cycles; reuse its count
+@@ -2361,6 +2415,11 @@ def _run_matching_once(
+             print(
+                 f"      Weight: {cycle_weight(graph, cycle):.2f} | "
+                 f"Egalitarian: {egalitarian_score(graph, cycle):.2f}"
++                + (
++                    f" | Expected value: "
++                    f"{cycle_value(graph, cycle, node_p, 0.0, DEFAULT_RELIABILITY.length_penalty):.2f}"
++                    if node_p else ""
++                )
+             )
+ 
+     else:
+diff --git a/functions/matching_config.py b/functions/matching_config.py
+index 5d66a1e..a47ca45 100644
+--- a/functions/matching_config.py
++++ b/functions/matching_config.py
+@@ -89,3 +89,35 @@ def engine_from_env():
+         max_cycles=_int("SWAP_MAX_CYCLES", d.max_cycles),
+         solver=os.getenv("SWAP_SOLVER", d.solver),
+     )
++
++
++@dataclass(frozen=True)
++class ReliabilityConfig:
++    """Reliability score (0-100, higher = more dependable) and how it feeds
++    the expected-value cycle score. Same status as EdgeWeights: heuristic
++    starting values, to be recalibrated once real swap history exists."""
++
++    # --- score bookkeeping -------------------------------------------------
++    start_score: float = 70.0      # new accounts
++    min_score: float = 0.0
++    max_score: float = 100.0
++    # --- events ------------------------------------------------------------
++    early_decline: float = -3.0    # declined a pending match
++    flake: float = -10.0           # confirmed, then declined
++    ghost: float = -3.0            # let a pending match expire unanswered
++    misrepresentation: float = -15.0  # reserved: needs a reporting flow
++    completion: float = 5.0        # swap completed
++    weekly_gain: float = 1.0       # passive recovery per full week ...
++    weekly_cap: float = 80.0       # ... but only up to this score
++    # --- probation ---------------------------------------------------------
++    probation_below: float = 40.0
++    probation_partner_min: float = 80.0   # 2-cycles only, with such partners
++    # --- p(no-show) = floor + span * ((100 - s) / 100) ** exponent ---------
++    p_floor: float = 0.04
++    p_span: float = 0.60
++    p_exponent: float = 0.70
++    # --- cycle value = sum(w) * P - length_penalty * L * (1 - P) -----------
++    length_penalty: float = 0.10
++
++
++DEFAULT_RELIABILITY = ReliabilityConfig()
+diff --git a/functions/reliability.py b/functions/reliability.py
+new file mode 100644
+index 0000000..20acfef
+--- /dev/null
++++ b/functions/reliability.py
+@@ -0,0 +1,271 @@
++"""
++SwapCycle - reliability score.
++
++A score from 0 to 100 per user, kept in the backend-only collection
++`reliability/{uid}` (firestore.rules gives clients no access to it, and the
++`users` collection is client-writable, so it must not live there).
++
++How it is used
++--------------
++* p_from_score(score)  -> no-show probability, fed to select_cycles(node_p=...)
++  so a cycle's value is its expected value (see cycle_arbitration.cycle_value).
++* make_cycle_ok(scores) -> probation rule: a user below `probation_below` can
++  only be placed in a 2-cycle with a partner at or above
++  `probation_partner_min`. Everyone else is weighted softly, never banned.
++
++How it changes
++--------------
++Every match that reaches a final status (completed / declined / expired) is
++scored exactly once (see process_match_outcomes):
++
++    completed                      +completion   for every member
++    declined, decliner never confirmed   early_decline for the decliner
++    declined, decliner had confirmed     flake          for the decliner
++    expired, member never confirmed      ghost          for that member
++
++plus a passive +weekly_gain per full week while below weekly_cap. The
++`penaltiesApplied` flag on the match, set in the same transaction as the
++score updates, makes a re-run a no-op.
++
++Matches created before this module existed have no `penaltiesApplied` field
++and are never scored.
++"""
++
++from datetime import datetime, timedelta, timezone
++
++from firebase_admin import firestore
++
++from matching_config import DEFAULT_RELIABILITY
++
++RELIABILITY = "reliability"
++WEEK = timedelta(days=7)
++
++TERMINAL_STATUSES = ("completed", "declined", "expired")
++
++
++# ------------------------------------------------------------------
++# Pure helpers
++# ------------------------------------------------------------------
++
++def clamp_score(score, cfg=DEFAULT_RELIABILITY):
++    return max(cfg.min_score, min(cfg.max_score, float(score)))
++
++
++def p_from_score(score, cfg=DEFAULT_RELIABILITY):
++    """No-show probability: floor + span * ((100 - s) / 100) ** exponent."""
++    s = clamp_score(score, cfg)
++    frac = (cfg.max_score - s) / (cfg.max_score - cfg.min_score)
++    return cfg.p_floor + cfg.p_span * frac ** cfg.p_exponent
++
++
++def node_probabilities(scores, cfg=DEFAULT_RELIABILITY):
++    return {u: p_from_score(s, cfg) for u, s in scores.items()}
++
++
++def in_probation(score, cfg=DEFAULT_RELIABILITY):
++    return score < cfg.probation_below
++
++
++def make_cycle_ok(scores, cfg=DEFAULT_RELIABILITY):
++    """Probation rule as a predicate for select_cycles(cycle_ok=...).
++    Users missing from `scores` count as new accounts (start_score)."""
++
++    def score_of(u):
++        return scores.get(u, cfg.start_score)
++
++    def ok(cycle):
++        flagged = [u for u in cycle if in_probation(score_of(u), cfg)]
++        if not flagged:
++            return True
++        if len(cycle) != 2 or len(flagged) != 1:
++            return False
++        partner = cycle[0] if cycle[1] == flagged[0] else cycle[1]
++        return score_of(partner) >= cfg.probation_partner_min
++
++    return ok
++
++
++def weekly_accrual(score, last, now, cfg=DEFAULT_RELIABILITY):
++    """Passive recovery. Returns (new_score, new_last).
++
++    +weekly_gain per FULL week since `last`, but only up to weekly_cap: a
++    user already at or above the cap gains nothing passively, and the cap is
++    never exceeded. `last` advances by whole weeks so partial weeks are not
++    lost."""
++    if last is None:
++        return score, now
++    weeks = int((now - last) // WEEK)
++    if weeks <= 0:
++        return score, last
++    new_last = last + weeks * WEEK
++    if score >= cfg.weekly_cap:
++        return score, new_last
++    return min(cfg.weekly_cap, score + weeks * cfg.weekly_gain), new_last
++
++
++def outcome_events(match, cfg=DEFAULT_RELIABILITY):
++    """Score changes a finished match implies: [(uid, kind, delta), ...].
++    Pure; unknown or open statuses return []. A declined match with no
++    `declinedBy` (written before that field existed) blames nobody."""
++    status = match.get("status")
++    cycle = list(match.get("cycle") or [])
++    confirmations = match.get("confirmations") or {}
++
++    if status == "completed":
++        return [(u, "completed", cfg.completion) for u in cycle]
++
++    if status == "declined":
++        decliner = match.get("declinedBy")
++        if decliner not in cycle:
++            return []
++        if confirmations.get(decliner) is True:
++            return [(decliner, "flake", cfg.flake)]
++        return [(decliner, "early_decline", cfg.early_decline)]
++
++    if status == "expired":
++        return [
++            (u, "ghost", cfg.ghost)
++            for u in cycle
++            if confirmations.get(u) is not True
++        ]
++
++    return []
++
++
++_COUNTER = {
++    "completed": "completed",
++    "early_decline": "earlyDeclines",
++    "flake": "flakes",
++    "ghost": "ghosts",
++}
++
++
++# ------------------------------------------------------------------
++# Firestore side
++# ------------------------------------------------------------------
++
++def _now(now):
++    return now or datetime.now(timezone.utc)
++
++
++def _as_aware(value):
++    if isinstance(value, datetime):
++        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
++    return None
++
++
++def _new_doc(now, cfg):
++    return {
++        "score": cfg.start_score,
++        "createdAt": now,
++        "lastWeeklyAt": now,
++        "updatedAt": now,
++        "completed": 0,
++        "earlyDeclines": 0,
++        "flakes": 0,
++        "ghosts": 0,
++    }
++
++
++def fetch_scores(db, uids, now=None, cfg=DEFAULT_RELIABILITY, persist=True):
++    """{uid: score} for every uid, with passive recovery applied.
++
++    Users with no document yet are new accounts: they get start_score and,
++    when `persist`, a document is created so their weekly recovery clock
++    starts. With persist=False (dry runs) nothing is written."""
++    now = _now(now)
++    coll = db.collection(RELIABILITY)
++    scores = {}
++    for uid in uids:
++        ref = coll.document(uid)
++        snap = ref.get()
++        if not snap.exists:
++            scores[uid] = cfg.start_score
++            if persist:
++                ref.set(_new_doc(now, cfg))
++            continue
++        data = snap.to_dict() or {}
++        score = clamp_score(data.get("score", cfg.start_score), cfg)
++        last = _as_aware(data.get("lastWeeklyAt")) or now
++        new_score, new_last = weekly_accrual(score, last, now, cfg)
++        scores[uid] = new_score
++        if persist and (new_score != score or new_last != last):
++            ref.update(
++                {"score": new_score, "lastWeeklyAt": new_last, "updatedAt": now}
++            )
++    return scores
++
++
++def _apply_txn(transaction, db, match_ref, now, cfg):
++    """Reads first, then writes (Firestore transaction rule)."""
++    snap = match_ref.get(transaction=transaction)
++    if not snap.exists:
++        return None
++    match = snap.to_dict() or {}
++    if match.get("penaltiesApplied") is not False:
++        return None  # already scored, or a pre-reliability match
++
++    events = outcome_events(match, cfg)
++    refs = {u: db.collection(RELIABILITY).document(u) for u, _, _ in events}
++    current = {
++        u: ref.get(transaction=transaction) for u, ref in refs.items()
++    }
++
++    for uid, kind, delta in events:
++        snap_u = current[uid]
++        doc = (snap_u.to_dict() or {}) if snap_u.exists else _new_doc(now, cfg)
++        score = clamp_score(doc.get("score", cfg.start_score), cfg)
++        last = _as_aware(doc.get("lastWeeklyAt")) or now
++        # Credit passive recovery up to now first, so it is not counted
++        # again on top of this event later.
++        score, last = weekly_accrual(score, last, now, cfg)
++        score = clamp_score(score + delta, cfg)
++        doc.update({"score": score, "lastWeeklyAt": last, "updatedAt": now})
++        counter = _COUNTER[kind]
++        doc[counter] = int(doc.get(counter, 0)) + 1
++        transaction.set(refs[uid], doc)
++
++    transaction.update(
++        match_ref,
++        {"penaltiesApplied": True, "penaltiesAppliedAt": now},
++    )
++    return len(events)
++
++
++def apply_match_outcome(db, match_id, now=None, cfg=DEFAULT_RELIABILITY):
++    """Score one finished match, atomically and at most once. Returns the
++    number of score changes made (0 when the outcome blames and credits
++    nobody), or None if the match was already scored / not eligible."""
++    now = _now(now)
++    match_ref = db.collection("matches").document(match_id)
++    transaction = db.transaction()
++    return firestore.transactional(_apply_txn)(
++        transaction, db, match_ref, now, cfg
++    )
++
++
++def process_match_outcomes(db, now=None, cfg=DEFAULT_RELIABILITY):
++    """Housekeeping step: score every finished match not yet scored.
++
++    Only matches carrying `penaltiesApplied: False` are looked at (save_matches
++    writes it on creation), so the query stays small and old matches are
++    never scored retroactively. One bad match never blocks the others.
++    Returns the number of matches scored."""
++    now = _now(now)
++    scored = 0
++    docs = (
++        db.collection("matches")
++        .where("penaltiesApplied", "==", False)
++        .stream()
++    )
++    for doc in docs:
++        if (doc.to_dict() or {}).get("status") not in TERMINAL_STATUSES:
++            continue
++        try:
++            if apply_match_outcome(db, doc.id, now, cfg) is not None:
++                scored += 1
++        except Exception as exc:
++            print(f"    WARNING: could not score match {doc.id}: {exc}")
++    if scored:
++        print(f"    {scored} finished match(es) scored for reliability.")
++    return scored
+diff --git a/matching_config.py b/matching_config.py
+index 5d66a1e..a47ca45 100644
+--- a/matching_config.py
++++ b/matching_config.py
+@@ -89,3 +89,35 @@ def engine_from_env():
+         max_cycles=_int("SWAP_MAX_CYCLES", d.max_cycles),
+         solver=os.getenv("SWAP_SOLVER", d.solver),
+     )
++
++
++@dataclass(frozen=True)
++class ReliabilityConfig:
++    """Reliability score (0-100, higher = more dependable) and how it feeds
++    the expected-value cycle score. Same status as EdgeWeights: heuristic
++    starting values, to be recalibrated once real swap history exists."""
++
++    # --- score bookkeeping -------------------------------------------------
++    start_score: float = 70.0      # new accounts
++    min_score: float = 0.0
++    max_score: float = 100.0
++    # --- events ------------------------------------------------------------
++    early_decline: float = -3.0    # declined a pending match
++    flake: float = -10.0           # confirmed, then declined
++    ghost: float = -3.0            # let a pending match expire unanswered
++    misrepresentation: float = -15.0  # reserved: needs a reporting flow
++    completion: float = 5.0        # swap completed
++    weekly_gain: float = 1.0       # passive recovery per full week ...
++    weekly_cap: float = 80.0       # ... but only up to this score
++    # --- probation ---------------------------------------------------------
++    probation_below: float = 40.0
++    probation_partner_min: float = 80.0   # 2-cycles only, with such partners
++    # --- p(no-show) = floor + span * ((100 - s) / 100) ** exponent ---------
++    p_floor: float = 0.04
++    p_span: float = 0.60
++    p_exponent: float = 0.70
++    # --- cycle value = sum(w) * P - length_penalty * L * (1 - P) -----------
++    length_penalty: float = 0.10
++
++
++DEFAULT_RELIABILITY = ReliabilityConfig()
+diff --git a/reliability.py b/reliability.py
+new file mode 100644
+index 0000000..20acfef
+--- /dev/null
++++ b/reliability.py
+@@ -0,0 +1,271 @@
++"""
++SwapCycle - reliability score.
++
++A score from 0 to 100 per user, kept in the backend-only collection
++`reliability/{uid}` (firestore.rules gives clients no access to it, and the
++`users` collection is client-writable, so it must not live there).
++
++How it is used
++--------------
++* p_from_score(score)  -> no-show probability, fed to select_cycles(node_p=...)
++  so a cycle's value is its expected value (see cycle_arbitration.cycle_value).
++* make_cycle_ok(scores) -> probation rule: a user below `probation_below` can
++  only be placed in a 2-cycle with a partner at or above
++  `probation_partner_min`. Everyone else is weighted softly, never banned.
++
++How it changes
++--------------
++Every match that reaches a final status (completed / declined / expired) is
++scored exactly once (see process_match_outcomes):
++
++    completed                      +completion   for every member
++    declined, decliner never confirmed   early_decline for the decliner
++    declined, decliner had confirmed     flake          for the decliner
++    expired, member never confirmed      ghost          for that member
++
++plus a passive +weekly_gain per full week while below weekly_cap. The
++`penaltiesApplied` flag on the match, set in the same transaction as the
++score updates, makes a re-run a no-op.
++
++Matches created before this module existed have no `penaltiesApplied` field
++and are never scored.
++"""
++
++from datetime import datetime, timedelta, timezone
++
++from firebase_admin import firestore
++
++from matching_config import DEFAULT_RELIABILITY
++
++RELIABILITY = "reliability"
++WEEK = timedelta(days=7)
++
++TERMINAL_STATUSES = ("completed", "declined", "expired")
++
++
++# ------------------------------------------------------------------
++# Pure helpers
++# ------------------------------------------------------------------
++
++def clamp_score(score, cfg=DEFAULT_RELIABILITY):
++    return max(cfg.min_score, min(cfg.max_score, float(score)))
++
++
++def p_from_score(score, cfg=DEFAULT_RELIABILITY):
++    """No-show probability: floor + span * ((100 - s) / 100) ** exponent."""
++    s = clamp_score(score, cfg)
++    frac = (cfg.max_score - s) / (cfg.max_score - cfg.min_score)
++    return cfg.p_floor + cfg.p_span * frac ** cfg.p_exponent
++
++
++def node_probabilities(scores, cfg=DEFAULT_RELIABILITY):
++    return {u: p_from_score(s, cfg) for u, s in scores.items()}
++
++
++def in_probation(score, cfg=DEFAULT_RELIABILITY):
++    return score < cfg.probation_below
++
++
++def make_cycle_ok(scores, cfg=DEFAULT_RELIABILITY):
++    """Probation rule as a predicate for select_cycles(cycle_ok=...).
++    Users missing from `scores` count as new accounts (start_score)."""
++
++    def score_of(u):
++        return scores.get(u, cfg.start_score)
++
++    def ok(cycle):
++        flagged = [u for u in cycle if in_probation(score_of(u), cfg)]
++        if not flagged:
++            return True
++        if len(cycle) != 2 or len(flagged) != 1:
++            return False
++        partner = cycle[0] if cycle[1] == flagged[0] else cycle[1]
++        return score_of(partner) >= cfg.probation_partner_min
++
++    return ok
++
++
++def weekly_accrual(score, last, now, cfg=DEFAULT_RELIABILITY):
++    """Passive recovery. Returns (new_score, new_last).
++
++    +weekly_gain per FULL week since `last`, but only up to weekly_cap: a
++    user already at or above the cap gains nothing passively, and the cap is
++    never exceeded. `last` advances by whole weeks so partial weeks are not
++    lost."""
++    if last is None:
++        return score, now
++    weeks = int((now - last) // WEEK)
++    if weeks <= 0:
++        return score, last
++    new_last = last + weeks * WEEK
++    if score >= cfg.weekly_cap:
++        return score, new_last
++    return min(cfg.weekly_cap, score + weeks * cfg.weekly_gain), new_last
++
++
++def outcome_events(match, cfg=DEFAULT_RELIABILITY):
++    """Score changes a finished match implies: [(uid, kind, delta), ...].
++    Pure; unknown or open statuses return []. A declined match with no
++    `declinedBy` (written before that field existed) blames nobody."""
++    status = match.get("status")
++    cycle = list(match.get("cycle") or [])
++    confirmations = match.get("confirmations") or {}
++
++    if status == "completed":
++        return [(u, "completed", cfg.completion) for u in cycle]
++
++    if status == "declined":
++        decliner = match.get("declinedBy")
++        if decliner not in cycle:
++            return []
++        if confirmations.get(decliner) is True:
++            return [(decliner, "flake", cfg.flake)]
++        return [(decliner, "early_decline", cfg.early_decline)]
++
++    if status == "expired":
++        return [
++            (u, "ghost", cfg.ghost)
++            for u in cycle
++            if confirmations.get(u) is not True
++        ]
++
++    return []
++
++
++_COUNTER = {
++    "completed": "completed",
++    "early_decline": "earlyDeclines",
++    "flake": "flakes",
++    "ghost": "ghosts",
++}
++
++
++# ------------------------------------------------------------------
++# Firestore side
++# ------------------------------------------------------------------
++
++def _now(now):
++    return now or datetime.now(timezone.utc)
++
++
++def _as_aware(value):
++    if isinstance(value, datetime):
++        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
++    return None
++
++
++def _new_doc(now, cfg):
++    return {
++        "score": cfg.start_score,
++        "createdAt": now,
++        "lastWeeklyAt": now,
++        "updatedAt": now,
++        "completed": 0,
++        "earlyDeclines": 0,
++        "flakes": 0,
++        "ghosts": 0,
++    }
++
++
++def fetch_scores(db, uids, now=None, cfg=DEFAULT_RELIABILITY, persist=True):
++    """{uid: score} for every uid, with passive recovery applied.
++
++    Users with no document yet are new accounts: they get start_score and,
++    when `persist`, a document is created so their weekly recovery clock
++    starts. With persist=False (dry runs) nothing is written."""
++    now = _now(now)
++    coll = db.collection(RELIABILITY)
++    scores = {}
++    for uid in uids:
++        ref = coll.document(uid)
++        snap = ref.get()
++        if not snap.exists:
++            scores[uid] = cfg.start_score
++            if persist:
++                ref.set(_new_doc(now, cfg))
++            continue
++        data = snap.to_dict() or {}
++        score = clamp_score(data.get("score", cfg.start_score), cfg)
++        last = _as_aware(data.get("lastWeeklyAt")) or now
++        new_score, new_last = weekly_accrual(score, last, now, cfg)
++        scores[uid] = new_score
++        if persist and (new_score != score or new_last != last):
++            ref.update(
++                {"score": new_score, "lastWeeklyAt": new_last, "updatedAt": now}
++            )
++    return scores
++
++
++def _apply_txn(transaction, db, match_ref, now, cfg):
++    """Reads first, then writes (Firestore transaction rule)."""
++    snap = match_ref.get(transaction=transaction)
++    if not snap.exists:
++        return None
++    match = snap.to_dict() or {}
++    if match.get("penaltiesApplied") is not False:
++        return None  # already scored, or a pre-reliability match
++
++    events = outcome_events(match, cfg)
++    refs = {u: db.collection(RELIABILITY).document(u) for u, _, _ in events}
++    current = {
++        u: ref.get(transaction=transaction) for u, ref in refs.items()
++    }
++
++    for uid, kind, delta in events:
++        snap_u = current[uid]
++        doc = (snap_u.to_dict() or {}) if snap_u.exists else _new_doc(now, cfg)
++        score = clamp_score(doc.get("score", cfg.start_score), cfg)
++        last = _as_aware(doc.get("lastWeeklyAt")) or now
++        # Credit passive recovery up to now first, so it is not counted
++        # again on top of this event later.
++        score, last = weekly_accrual(score, last, now, cfg)
++        score = clamp_score(score + delta, cfg)
++        doc.update({"score": score, "lastWeeklyAt": last, "updatedAt": now})
++        counter = _COUNTER[kind]
++        doc[counter] = int(doc.get(counter, 0)) + 1
++        transaction.set(refs[uid], doc)
++
++    transaction.update(
++        match_ref,
++        {"penaltiesApplied": True, "penaltiesAppliedAt": now},
++    )
++    return len(events)
++
++
++def apply_match_outcome(db, match_id, now=None, cfg=DEFAULT_RELIABILITY):
++    """Score one finished match, atomically and at most once. Returns the
++    number of score changes made (0 when the outcome blames and credits
++    nobody), or None if the match was already scored / not eligible."""
++    now = _now(now)
++    match_ref = db.collection("matches").document(match_id)
++    transaction = db.transaction()
++    return firestore.transactional(_apply_txn)(
++        transaction, db, match_ref, now, cfg
++    )
++
++
++def process_match_outcomes(db, now=None, cfg=DEFAULT_RELIABILITY):
++    """Housekeeping step: score every finished match not yet scored.
++
++    Only matches carrying `penaltiesApplied: False` are looked at (save_matches
++    writes it on creation), so the query stays small and old matches are
++    never scored retroactively. One bad match never blocks the others.
++    Returns the number of matches scored."""
++    now = _now(now)
++    scored = 0
++    docs = (
++        db.collection("matches")
++        .where("penaltiesApplied", "==", False)
++        .stream()
++    )
++    for doc in docs:
++        if (doc.to_dict() or {}).get("status") not in TERMINAL_STATUSES:
++            continue
++        try:
++            if apply_match_outcome(db, doc.id, now, cfg) is not None:
++                scored += 1
++        except Exception as exc:
++            print(f"    WARNING: could not score match {doc.id}: {exc}")
++    if scored:
++        print(f"    {scored} finished match(es) scored for reliability.")
++    return scored
+diff --git a/sync_functions.py b/sync_functions.py
+index 79c8c00..b6d5694 100644
+--- a/sync_functions.py
++++ b/sync_functions.py
+@@ -23,6 +23,7 @@ FILES = [
+     "ai_preference.py",
+     "cycle_arbitration.py",
+     "matching_config.py",
++    "reliability.py",
+ ]
+ 
+ 
+diff --git a/tests/rules/firestore.rules.test.js b/tests/rules/firestore.rules.test.js
+index c3bfb4c..4740f79 100644
+--- a/tests/rules/firestore.rules.test.js
++++ b/tests/rules/firestore.rules.test.js
+@@ -474,3 +474,24 @@ describe('users', () => {
+       { displayName: 'Alice', photoUrl: '', lastSeen: serverTimestamp() }));
+   });
+ });
++
++// ---------------------------------------------------------------------------
++describe('reliability', () => {
++  test('clients cannot read or write reliability scores', async () => {
++    await seed((db) => setDoc(doc(db, 'reliability/alice'), { score: 70 }));
++    await assertFails(getDoc(doc(qiu('alice'), 'reliability/alice')));
++    await assertFails(setDoc(doc(qiu('alice'), 'reliability/alice'), { score: 100 }));
++    await assertFails(updateDoc(doc(qiu('alice'), 'reliability/alice'), { score: 100 }));
++  });
++
++  test('a client cannot mark a match as already scored', async () => {
++    await seedMatch({ penaltiesApplied: false });
++    await assertFails(updateDoc(doc(qiu('alice'), MATCH), { penaltiesApplied: true }));
++  });
++
++  test('declining still works with the scoring flag present', async () => {
++    await seedMatch({ penaltiesApplied: false });
++    await assertSucceeds(updateDoc(doc(qiu('alice'), MATCH),
++      { status: 'declined', declinedBy: 'alice' }));
++  });
++});
+diff --git a/tests/test_expected_value.py b/tests/test_expected_value.py
+new file mode 100644
+index 0000000..038e207
+--- /dev/null
++++ b/tests/test_expected_value.py
+@@ -0,0 +1,173 @@
++"""Fix 4: expected-value cycle score (cycle_value + select_cycles(node_p=...))."""
++import itertools
++import random
++
++import networkx as nx
++import pytest
++
++from cycle_arbitration import (
++    cycle_success_prob,
++    cycle_value,
++    cycle_weight,
++    enumerate_cycles,
++    select_cycles,
++)
++
++QUIET = dict(log=lambda *a: None)
++
++
++def graph(*edges):
++    G = nx.DiGraph()
++    for u, v, w in edges:
++        G.add_edge(u, v, weight=w)
++    return G
++
++
++def four_vs_two(w4=0.9, w2=0.6):
++    """One 4-cycle A>B>C>D>A (w4 per edge) over two 2-cycles A<>B, C<>D (w2)."""
++    return graph(
++        ("A", "B", w4), ("B", "C", w4), ("C", "D", w4), ("D", "A", w4),
++        ("B", "A", w2), ("D", "C", w2),
++    )
++
++
++def total(G, cycles, **kw):
++    return sum(cycle_value(G, c, **kw) for c in cycles)
++
++
++# ---------------------------------------------------------------- formula
++
++def test_formula_matches_hand_calculation():
++    G = graph(("a", "b", 0.8), ("b", "a", 0.8))
++    p = {"a": 0.1, "b": 0.1}
++    P = 0.9 * 0.9
++    expected = 1.6 * P - 0.1 * 2 * (1 - P)
++    assert cycle_success_prob(["a", "b"], p) == pytest.approx(P)
++    assert cycle_value(G, ["a", "b"], p) == pytest.approx(expected)
++
++
++def test_without_reliability_value_is_the_plain_weight_sum():
++    G = four_vs_two()
++    for c in enumerate_cycles(G, 4):
++        assert cycle_value(G, c) == pytest.approx(cycle_weight(G, c))
++        assert cycle_value(G, c, {}) == pytest.approx(cycle_weight(G, c))
++
++
++def test_missing_users_get_default_p():
++    G = graph(("a", "b", 0.8), ("b", "a", 0.8))
++    assert cycle_value(G, ["a", "b"], {"a": 0.2}, default_p=0.2) == pytest.approx(
++        cycle_value(G, ["a", "b"], {"a": 0.2, "b": 0.2})
++    )
++
++
++def test_certain_failure_is_negative():
++    G = graph(("a", "b", 0.8), ("b", "a", 0.8))
++    assert cycle_value(G, ["a", "b"], {"a": 1.0, "b": 0.0}) == pytest.approx(-0.2)
++
++
++def test_value_never_exceeds_weight_sum_for_valid_p():
++    G = four_vs_two()
++    rng = random.Random(1)
++    for c in enumerate_cycles(G, 4):
++        p = {u: rng.random() for u in c}
++        assert cycle_value(G, c, p) <= cycle_weight(G, c) + 1e-12
++
++
++# -------------------------------------------------- backwards compatibility
++
++@pytest.mark.parametrize("solver", ["greedy", "ilp"])
++def test_no_node_p_gives_the_old_selection(solver):
++    G = four_vs_two()
++    old, _, _ = select_cycles(G, 4, solver=solver, **QUIET)
++    new, _, _ = select_cycles(G, 4, solver=solver, node_p=None, **QUIET)
++    assert sorted(map(sorted, old)) == sorted(map(sorted, new))
++    assert sorted(old[0]) == ["A", "B", "C", "D"]  # 3.6 beats 3.0
++
++
++# --------------------------------------------- the behaviour we want (fix 4)
++
++def test_reliable_users_keep_the_long_cycle():
++    G = four_vs_two()
++    p = {u: 0.04 for u in "ABCD"}
++    cycles, _, _ = select_cycles(G, 4, solver="ilp", node_p=p, **QUIET)
++    assert [sorted(c) for c in cycles] == [["A", "B", "C", "D"]]
++
++
++def test_one_flaky_member_pushes_it_to_two_cycles():
++    G = four_vs_two()
++    p = {"A": 0.04, "B": 0.04, "C": 0.04, "D": 0.30}
++    cycles, _, _ = select_cycles(G, 4, solver="ilp", node_p=p, **QUIET)
++    assert sorted(sorted(c) for c in cycles) == [["A", "B"], ["C", "D"]]
++    # ... and that really is worth more in expectation
++    long_value = cycle_value(G, ["A", "B", "C", "D"], p)
++    assert total(G, cycles, node_p=p) > long_value
++
++
++@pytest.mark.parametrize("solver", ["greedy", "ilp"])
++def test_cycles_not_worth_proposing_are_dropped(solver):
++    G = graph(("a", "b", 0.5), ("b", "a", 0.5))
++    p = {"a": 0.64, "b": 0.64}
++    assert cycle_value(G, ["a", "b"], p) < 0
++    cycles, remaining, _ = select_cycles(G, 4, solver=solver, node_p=p, **QUIET)
++    assert cycles == [] and remaining == {"a", "b"}
++
++
++@pytest.mark.parametrize("solver", ["greedy", "ilp"])
++def test_cycle_ok_removes_cycles_from_the_pool(solver):
++    G = four_vs_two()
++    cycles, _, _ = select_cycles(
++        G, 4, solver=solver, cycle_ok=lambda c: len(c) == 2, **QUIET
++    )
++    assert sorted(sorted(c) for c in cycles) == [["A", "B"], ["C", "D"]]
++
++
++# ------------------------------------- optimality against brute force
++
++def _random_graph(rng, n=7, density=0.35):
++    G = nx.DiGraph()
++    G.add_nodes_from(range(n))
++    for u in range(n):
++        for v in range(n):
++            if u != v and rng.random() < density:
++                G.add_edge(u, v, weight=round(rng.uniform(0.5, 1.0), 2))
++    return G
++
++
++def _best_packing_value(G, pool, value):
++    best = 0.0
++    for r in range(len(pool) + 1):
++        for combo in itertools.combinations(range(len(pool)), r):
++            used, ok = set(), True
++            for i in combo:
++                if used & set(pool[i]):
++                    ok = False
++                    break
++                used |= set(pool[i])
++            if ok:
++                best = max(best, sum(value(pool[i]) for i in combo))
++        if r > 4:
++            break
++    return best
++
++
++@pytest.mark.parametrize("seed", range(6))
++def test_ilp_is_optimal_and_never_worse_than_greedy(seed):
++    rng = random.Random(seed)
++    G = _random_graph(rng)
++    p = {u: rng.choice([0.04, 0.2, 0.5]) for u in G.nodes()}
++
++    def value(c):
++        return cycle_value(G, c, p)
++
++    pool = [c for c in enumerate_cycles(G, 4) if value(c) > 0]
++    ilp, _, _ = select_cycles(G, 4, solver="ilp", node_p=p, **QUIET)
++    greedy, _, _ = select_cycles(G, 4, solver="greedy", node_p=p, **QUIET)
++
++    assert total(G, ilp, node_p=p) >= total(G, greedy, node_p=p) - 1e-9
++    assert total(G, ilp, node_p=p) == pytest.approx(
++        _best_packing_value(G, pool, value), abs=1e-6
++    )
++    for sel in (ilp, greedy):
++        members = [u for c in sel for u in c]
++        assert len(members) == len(set(members))  # no user in two cycles
++        assert all(value(c) > 0 for c in sel)
+diff --git a/tests/test_reliability.py b/tests/test_reliability.py
+new file mode 100644
+index 0000000..149a198
+--- /dev/null
++++ b/tests/test_reliability.py
+@@ -0,0 +1,339 @@
++"""Fix 5: reliability score (reliability.py) against an in-memory Firestore."""
++from datetime import datetime, timedelta, timezone
++
++import pytest
++
++import firestore_bridge as bridge
++import reliability as rel
++from matching_config import DEFAULT_RELIABILITY as CFG
++
++NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
++WEEK = timedelta(days=7)
++
++
++# ------------------------------------------------------------ in-memory db
++
++class Snap:
++    def __init__(self, id_, data):
++        self.id, self._d = id_, data
++
++    @property
++    def exists(self):
++        return self._d is not None
++
++    def to_dict(self):
++        return dict(self._d) if self._d is not None else None
++
++
++class Ref:
++    def __init__(self, db, coll, id_):
++        self.db, self.coll, self.id = db, coll, id_
++
++    def get(self, transaction=None):
++        return Snap(self.id, self.db.data.setdefault(self.coll, {}).get(self.id))
++
++    def set(self, data):
++        self.db.data.setdefault(self.coll, {})[self.id] = dict(data)
++
++    def update(self, data):
++        self.db.data[self.coll][self.id].update(data)
++
++
++class Query:
++    def __init__(self, db, coll, rows):
++        self.db, self.coll, self.rows = db, coll, rows
++
++    def stream(self):
++        return [Snap(k, self.db.data[self.coll][k]) for k in self.rows]
++
++
++class Coll:
++    def __init__(self, db, name):
++        self.db, self.name = db, name
++
++    def document(self, id_):
++        return Ref(self.db, self.name, id_)
++
++    def where(self, field, op, value):
++        assert op == "=="
++        rows = self.db.data.setdefault(self.name, {})
++        return Query(self.db, self.name,
++                     [k for k, v in rows.items() if field in v and v[field] == value])
++
++
++class Txn:
++    def set(self, ref, data):
++        ref.set(data)
++
++    def update(self, ref, data):
++        ref.update(data)
++
++
++class DB:
++    def __init__(self, matches=None, scores=None):
++        self.data = {"matches": matches or {}, "reliability": scores or {}}
++
++    def collection(self, name):
++        return Coll(self, name)
++
++    def transaction(self):
++        return Txn()
++
++
++@pytest.fixture(autouse=True)
++def passthrough_transactional(monkeypatch):
++    monkeypatch.setattr(rel.firestore, "transactional", lambda f: f)
++
++
++def M(status, cycle=("a", "b", "c"), **kw):
++    return {"status": status, "cycle": list(cycle), "penaltiesApplied": False, **kw}
++
++
++def score_doc(score, last=NOW, **kw):
++    return {"score": score, "lastWeeklyAt": last, "completed": 0,
++            "earlyDeclines": 0, "flakes": 0, "ghosts": 0, **kw}
++
++
++def score(db, uid):
++    return db.data["reliability"][uid]["score"]
++
++
++# ---------------------------------------------------------------- p(score)
++
++@pytest.mark.parametrize("s,expected", [
++    (100, 0.04), (90, 0.16), (80, 0.234), (70, 0.298), (40, 0.460), (0, 0.64),
++])
++def test_p_curve(s, expected):
++    assert rel.p_from_score(s) == pytest.approx(expected, abs=0.001)
++
++
++def test_p_falls_as_score_rises_and_is_clamped():
++    ps = [rel.p_from_score(s) for s in range(0, 101, 5)]
++    assert ps == sorted(ps, reverse=True)
++    assert rel.p_from_score(-50) == rel.p_from_score(0)
++    assert rel.p_from_score(500) == rel.p_from_score(100)
++
++
++# ------------------------------------------------------------ passive gain
++
++def test_weekly_accrual_counts_full_weeks_only():
++    s, last = rel.weekly_accrual(50, NOW - 2.5 * WEEK, NOW)
++    assert s == 52 and last == NOW - 0.5 * WEEK
++
++
++def test_weekly_accrual_stops_at_the_cap():
++    assert rel.weekly_accrual(78, NOW - 10 * WEEK, NOW)[0] == 80
++
++
++def test_weekly_accrual_never_lowers_or_lifts_above_the_cap():
++    assert rel.weekly_accrual(92, NOW - 10 * WEEK, NOW)[0] == 92
++
++
++def test_weekly_accrual_within_a_week_changes_nothing():
++    assert rel.weekly_accrual(50, NOW - timedelta(days=6), NOW) == (50, NOW - timedelta(days=6))
++
++
++# ----------------------------------------------------------- what counts
++
++def test_completed_credits_everyone():
++    ev = rel.outcome_events(M("completed"))
++    assert ev == [("a", "completed", 5), ("b", "completed", 5), ("c", "completed", 5)]
++
++
++def test_decline_before_confirming_is_an_early_decline():
++    ev = rel.outcome_events(M("declined", declinedBy="b", confirmations={"a": True}))
++    assert ev == [("b", "early_decline", -3)]
++
++
++def test_decline_after_confirming_is_a_flake():
++    ev = rel.outcome_events(
++        M("declined", declinedBy="b", confirmations={"a": True, "b": True}))
++    assert ev == [("b", "flake", -10)]
++
++
++def test_expiry_blames_only_those_who_never_confirmed():
++    ev = rel.outcome_events(M("expired", confirmations={"a": True}))
++    assert ev == [("b", "ghost", -3), ("c", "ghost", -3)]
++
++
++def test_legacy_decline_without_declinedby_blames_nobody():
++    assert rel.outcome_events(M("declined")) == []
++    assert rel.outcome_events(M("declined", declinedBy="stranger")) == []
++
++
++@pytest.mark.parametrize("status", ["pending", "confirmed"])
++def test_open_matches_have_no_events(status):
++    assert rel.outcome_events(M(status)) == []
++
++
++# ----------------------------------------------------- applying outcomes
++
++def test_flake_lowers_the_score_and_marks_the_match():
++    db = DB(matches={"m": M("declined", declinedBy="b",
++                            confirmations={"a": True, "b": True})},
++            scores={"b": score_doc(70)})
++    assert rel.apply_match_outcome(db, "m", NOW) == 1
++    assert score(db, "b") == 60
++    assert db.data["reliability"]["b"]["flakes"] == 1
++    assert db.data["matches"]["m"]["penaltiesApplied"] is True
++
++
++def test_new_user_starts_at_the_default_then_takes_the_penalty():
++    db = DB(matches={"m": M("declined", declinedBy="b")})
++    rel.apply_match_outcome(db, "m", NOW)
++    assert score(db, "b") == CFG.start_score + CFG.early_decline
++
++
++def test_scoring_twice_changes_nothing_the_second_time():
++    db = DB(matches={"m": M("completed")}, scores={"a": score_doc(70)})
++    assert rel.apply_match_outcome(db, "m", NOW) == 3
++    after = {u: dict(d) for u, d in db.data["reliability"].items()}
++    assert rel.apply_match_outcome(db, "m", NOW + WEEK) is None
++    assert db.data["reliability"] == after
++    assert score(db, "a") == 75
++
++
++def test_matches_without_the_flag_are_never_scored():
++    legacy = {"status": "completed", "cycle": ["a", "b"]}
++    db = DB(matches={"m": legacy})
++    assert rel.apply_match_outcome(db, "m", NOW) is None
++    assert db.data["reliability"] == {}
++    assert "penaltiesApplied" not in db.data["matches"]["m"]
++
++
++def test_score_is_clamped():
++    db = DB(matches={"m": M("completed", ("a", "b")), "n": M("declined", declinedBy="b",
++                         confirmations={"b": True})},
++            scores={"a": score_doc(98), "b": score_doc(4)})
++    rel.apply_match_outcome(db, "m", NOW)
++    rel.apply_match_outcome(db, "n", NOW)
++    assert score(db, "a") == 100
++    assert score(db, "b") == 0  # 4 + 5 - 10 would be -1; clamped at 0
++
++
++def test_event_credits_passive_recovery_first():
++    db = DB(matches={"m": M("completed", ("a", "b"))},
++            scores={"a": score_doc(50, last=NOW - 3 * WEEK)})
++    rel.apply_match_outcome(db, "m", NOW)
++    assert score(db, "a") == 50 + 3 + 5
++    # nothing left to accrue for those 3 weeks
++    assert rel.weekly_accrual(score(db, "a"), db.data["reliability"]["a"]["lastWeeklyAt"], NOW)[0] == 58
++
++
++def test_process_scores_each_finished_match_once_and_skips_open_ones():
++    db = DB(matches={
++        "done": M("completed", ("a", "b")),
++        "open": M("pending", ("c", "d")),
++        "old": {"status": "completed", "cycle": ["e", "f"]},
++    })
++    assert rel.process_match_outcomes(db, NOW) == 1
++    assert rel.process_match_outcomes(db, NOW) == 0
++    assert set(db.data["reliability"]) == {"a", "b"}
++
++
++def test_one_broken_match_does_not_block_the_rest(monkeypatch):
++    db = DB(matches={"bad": M("completed", ("a", "b")), "good": M("completed", ("c", "d"))})
++    real = rel.apply_match_outcome
++
++    def flaky(db_, mid, now=None, cfg=CFG):
++        if mid == "bad":
++            raise RuntimeError("boom")
++        return real(db_, mid, now, cfg)
++
++    monkeypatch.setattr(rel, "apply_match_outcome", flaky)
++    assert rel.process_match_outcomes(db, NOW) == 1
++    assert score(db, "c") == 75
++    assert db.data["matches"]["bad"]["penaltiesApplied"] is False  # retried next run
++
++
++# ------------------------------------------------------------- fetch_scores
++
++def test_fetch_scores_creates_documents_for_new_users():
++    db = DB()
++    assert rel.fetch_scores(db, ["a"], NOW) == {"a": 70}
++    assert db.data["reliability"]["a"]["lastWeeklyAt"] == NOW
++
++
++def test_fetch_scores_does_not_write_on_a_dry_run():
++    db = DB(scores={"b": score_doc(60, last=NOW - 2 * WEEK)})
++    got = rel.fetch_scores(db, ["a", "b"], NOW, persist=False)
++    assert got == {"a": 70, "b": 62}
++    assert "a" not in db.data["reliability"]
++    assert db.data["reliability"]["b"]["score"] == 60
++
++
++def test_fetch_scores_persists_passive_recovery_once():
++    db = DB(scores={"b": score_doc(60, last=NOW - 2 * WEEK)})
++    assert rel.fetch_scores(db, ["b"], NOW)["b"] == 62
++    assert rel.fetch_scores(db, ["b"], NOW)["b"] == 62
++
++
++# ---------------------------------------------------------------- probation
++
++def test_probation_allows_only_a_pair_with_a_strong_partner():
++    ok = rel.make_cycle_ok({"p": 30, "good": 85, "mid": 70, "q": 20})
++    assert ok(["p", "good"]) and ok(["good", "p"])
++    assert not ok(["p", "mid"])               # partner below 80
++    assert not ok(["p", "good", "mid"])       # not a 2-cycle
++    assert not ok(["p", "q"])                 # two on probation
++    assert ok(["good", "mid"])                # nobody on probation
++
++
++def test_users_just_at_the_threshold_are_not_on_probation():
++    ok = rel.make_cycle_ok({"edge": 40, "mid": 70, "x": 60})
++    assert ok(["edge", "mid", "x"])
++
++
++def test_a_user_on_probation_recovers_without_matching():
++    db = DB(scores={"p": score_doc(38, last=NOW - 2 * WEEK)})
++    s = rel.fetch_scores(db, ["p"], NOW)["p"]
++    assert s == 40 and not rel.in_probation(s)
++
++
++def test_unknown_users_count_as_new_accounts_in_the_probation_rule():
++    assert rel.make_cycle_ok({})(["x", "y", "z"])
++
++
++# ------------------------------------------------- wiring into the bridge
++
++def test_housekeeping_scores_matches_after_expiring_them(monkeypatch):
++    order = []
++    monkeypatch.setattr(bridge, "expire_stale_matches", lambda db: order.append("expire"))
++    monkeypatch.setattr(bridge, "process_match_outcomes", lambda db: order.append("score"))
++    monkeypatch.setattr(bridge, "sync_listing_statuses", lambda db: order.append("sync"))
++    bridge.housekeeping(object())
++    assert order == ["expire", "score", "sync"]
++
++
++def test_a_failing_score_step_never_blocks_matching(monkeypatch):
++    def boom(db):
++        raise RuntimeError("firestore down")
++    called = []
++    monkeypatch.setattr(bridge, "expire_stale_matches", lambda db: None)
++    monkeypatch.setattr(bridge, "process_match_outcomes", boom)
++    monkeypatch.setattr(bridge, "sync_listing_statuses", lambda db: called.append(1))
++    bridge.housekeeping(object())
++    assert called == [1]
++
++
++def test_expired_match_is_scored_in_the_same_housekeeping_pass():
++    class Match(dict):
++        pass
++    past = NOW - timedelta(hours=1)
++    db = DB(matches={"m": M("pending", ("a", "b"), confirmations={"a": True},
++                            expiresAt=past)})
++    # expire_stale_matches needs where("status","==",...) too
++    orig_where = Coll.where
++
++    def where(self, field, op, value):
++        if op == "==" and field == "status":
++            rows = self.db.data[self.name]
++            return Query(self.db, self.name, [k for k, v in rows.items() if v.get(field) == value])
++        return orig_where(self, field, op, value)
++    Coll.where = where
++    try:
++        bridge.expire_stale_matches(db, now=NOW)
++        rel.process_match_outcomes(db, NOW)
++    finally:
++        Coll.where = orig_where
++    assert score(db, "b") == 67 and "a" not in db.data["reliability"]
+diff --git a/tests/test_reliability_wiring.py b/tests/test_reliability_wiring.py
+new file mode 100644
+index 0000000..8379961
+--- /dev/null
++++ b/tests/test_reliability_wiring.py
+@@ -0,0 +1,88 @@
++"""Reliability end to end through firestore_bridge.main() (fake Firestore)."""
++import pytest
++
++import firestore_bridge as bridge
++from test_bridge_main_smoke import run_main, wired  # noqa: F401  (fixtures)
++
++GOOD = {"x": 90, "y": 90, "a": 90, "b": 90}
++
++
++def fake_scores(table, seen=None):
++    def fetch(db, uids, now=None, cfg=None, persist=True):
++        if seen is not None:
++            seen["persist"] = persist
++            seen["uids"] = set(uids)
++        return {u: table.get(u, 70) for u in uids}
++    return fetch
++
++
++@pytest.fixture
++def spy(monkeypatch):
++    seen = {}
++    real = bridge.select_cycles
++
++    def wrapper(*args, **kw):
++        seen["node_p"] = kw.get("node_p")
++        seen["cycle_ok"] = kw.get("cycle_ok")
++        return real(*args, **kw)
++
++    monkeypatch.setattr(bridge, "select_cycles", wrapper)
++    return seen
++
++
++def cycle_of(db):
++    (m,) = db.collections["matches"].values()
++    return set(m["cycle"])
++
++
++def test_scores_become_no_show_probabilities(monkeypatch, wired, spy):
++    monkeypatch.setattr(bridge, "fetch_scores", fake_scores({**GOOD, "a": 40}))
++    run_main(monkeypatch, "--no-ai")
++    assert spy["node_p"]["x"] == pytest.approx(0.16, abs=0.001)
++    assert spy["node_p"]["a"] == pytest.approx(0.46, abs=0.001)
++    assert callable(spy["cycle_ok"])
++
++
++def test_probation_user_is_left_out_of_a_three_cycle_either_way(monkeypatch, wired):
++    monkeypatch.setattr(bridge, "fetch_scores", fake_scores({**GOOD, "b": 30}))
++    run_main(monkeypatch, "--no-ai")
++    assert "a" in cycle_of(wired) and "b" not in cycle_of(wired)
++
++
++def test_probation_rule_mirrors_for_the_other_candidate(monkeypatch, wired):
++    monkeypatch.setattr(bridge, "fetch_scores", fake_scores({**GOOD, "a": 30}))
++    run_main(monkeypatch, "--no-ai")
++    assert "b" in cycle_of(wired) and "a" not in cycle_of(wired)
++
++
++def test_new_matches_carry_the_scoring_flag(monkeypatch, wired):
++    monkeypatch.setattr(bridge, "fetch_scores", fake_scores(GOOD))
++    run_main(monkeypatch, "--no-ai")
++    (m,) = wired.collections["matches"].values()
++    assert m["penaltiesApplied"] is False
++
++
++def test_dry_run_does_not_persist_scores(monkeypatch, wired):
++    seen = {}
++    monkeypatch.setattr(bridge, "fetch_scores", fake_scores(GOOD, seen))
++    run_main(monkeypatch, "--dry-run", "--no-ai")
++    assert seen["persist"] is False
++
++
++def test_a_score_read_failure_falls_back_to_plain_weights(monkeypatch, wired, spy):
++    def boom(*a, **k):
++        raise RuntimeError("firestore down")
++    monkeypatch.setattr(bridge, "fetch_scores", boom)
++    run_main(monkeypatch, "--no-ai")
++    assert spy["node_p"] is None and spy["cycle_ok"] is None
++    assert len(wired.collections["matches"]) == 1
++
++
++@pytest.mark.parametrize("flag", ["off", "0", "false"])
++def test_kill_switch(monkeypatch, wired, spy, flag):
++    called = []
++    monkeypatch.setattr(bridge, "fetch_scores",
++                        lambda *a, **k: called.append(1) or {})
++    monkeypatch.setenv("SWAP_RELIABILITY", flag)
++    run_main(monkeypatch, "--no-ai")
++    assert not called and spy["node_p"] is None
