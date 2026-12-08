@@ -23,6 +23,7 @@ FILES = [
     "ai_preference.py",
     "cycle_arbitration.py",
     "matching_config.py",
+    "reliability.py",
 ]
 
 

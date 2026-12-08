@@ -6,6 +6,23 @@ Python tests: 213 passing (was 151). New test files:
 `test_functions_in_sync.py`. The Firestore rules tests were extended
 (`tests/rules/firestore.rules.test.js`) but **not run** (no emulator available).
 
+## Expected-value matching + reliability score (fixes 4 and 5)
+- `cycle_arbitration.py`: `cycle_value = sum(w) * P - 0.1 * L * (1 - P)`,
+  P = product of (1 - p_i). Used as the ILP objective and the greedy sort key
+  when `select_cycles(node_p=...)` is given; cycles with value <= 0 are never
+  proposed; `cycle_ok` removes cycles from the pool (probation). Without
+  `node_p` behaviour is unchanged.
+- `reliability.py` (new): score 0-100 in backend-only `reliability/{uid}`;
+  p(score) curve; probation rule; +5 completed, -3 early decline, -10
+  confirm-then-decline, -3 expired without confirming, +1/week up to 80.
+  Each finished match is scored once (`penaltiesApplied`, same transaction).
+- `firestore_bridge.py`: scores read before matching (`SWAP_RELIABILITY=off`
+  disables; a read failure falls back to plain weights); scoring runs in
+  `housekeeping` after expiry; new matches get `penaltiesApplied: false`.
+- `firestore.rules`: explicit deny for `reliability/*` (+ rules tests, not run).
+- New tests: `test_expected_value.py`, `test_reliability.py`,
+  `test_reliability_wiring.py`.
+
 ## Matching engine
 - `cycle_arbitration.py`: enumerate once, user->cycle index, own bounded
   enumerator, SCC trim + top-k pruning, cycle cap, optional ILP, egalitarian

@@ -89,3 +89,35 @@ def engine_from_env():
         max_cycles=_int("SWAP_MAX_CYCLES", d.max_cycles),
         solver=os.getenv("SWAP_SOLVER", d.solver),
     )
+
+
+@dataclass(frozen=True)
+class ReliabilityConfig:
+    """Reliability score (0-100, higher = more dependable) and how it feeds
+    the expected-value cycle score. Same status as EdgeWeights: heuristic
+    starting values, to be recalibrated once real swap history exists."""
+
+    # --- score bookkeeping -------------------------------------------------
+    start_score: float = 70.0      # new accounts
+    min_score: float = 0.0
+    max_score: float = 100.0
+    # --- events ------------------------------------------------------------
+    early_decline: float = -3.0    # declined a pending match
+    flake: float = -10.0           # confirmed, then declined
+    ghost: float = -3.0            # let a pending match expire unanswered
+    misrepresentation: float = -15.0  # reserved: needs a reporting flow
+    completion: float = 5.0        # swap completed
+    weekly_gain: float = 1.0       # passive recovery per full week ...
+    weekly_cap: float = 80.0       # ... but only up to this score
+    # --- probation ---------------------------------------------------------
+    probation_below: float = 40.0
+    probation_partner_min: float = 80.0   # 2-cycles only, with such partners
+    # --- p(no-show) = floor + span * ((100 - s) / 100) ** exponent ---------
+    p_floor: float = 0.04
+    p_span: float = 0.60
+    p_exponent: float = 0.70
+    # --- cycle value = sum(w) * P - length_penalty * L * (1 - P) -----------
+    length_penalty: float = 0.10
+
+
+DEFAULT_RELIABILITY = ReliabilityConfig()

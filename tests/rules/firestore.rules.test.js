@@ -474,3 +474,24 @@ describe('users', () => {
       { displayName: 'Alice', photoUrl: '', lastSeen: serverTimestamp() }));
   });
 });
+
+// ---------------------------------------------------------------------------
+describe('reliability', () => {
+  test('clients cannot read or write reliability scores', async () => {
+    await seed((db) => setDoc(doc(db, 'reliability/alice'), { score: 70 }));
+    await assertFails(getDoc(doc(qiu('alice'), 'reliability/alice')));
+    await assertFails(setDoc(doc(qiu('alice'), 'reliability/alice'), { score: 100 }));
+    await assertFails(updateDoc(doc(qiu('alice'), 'reliability/alice'), { score: 100 }));
+  });
+
+  test('a client cannot mark a match as already scored', async () => {
+    await seedMatch({ penaltiesApplied: false });
+    await assertFails(updateDoc(doc(qiu('alice'), MATCH), { penaltiesApplied: true }));
+  });
+
+  test('declining still works with the scoring flag present', async () => {
+    await seedMatch({ penaltiesApplied: false });
+    await assertSucceeds(updateDoc(doc(qiu('alice'), MATCH),
+      { status: 'declined', declinedBy: 'alice' }));
+  });
+});

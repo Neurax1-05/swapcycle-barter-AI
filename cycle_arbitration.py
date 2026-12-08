@@ -69,6 +69,34 @@ def egalitarian_score(G, cycle):
     return min(G[u][v]["weight"] for u, v in _edges(cycle))
 
 
+def cycle_success_prob(cycle, node_p, default_p=0.0):
+    """P(every member follows through) = product of (1 - p_i), where p_i is
+    that user's no-show probability."""
+    prob = 1.0
+    for u in cycle:
+        prob *= 1.0 - min(max(node_p.get(u, default_p), 0.0), 1.0)
+    return prob
+
+
+def cycle_value(G, cycle, node_p=None, default_p=0.0, length_penalty=0.10):
+    """
+    Expected value of proposing a cycle:
+
+        value = sum(w) * P  -  length_penalty * L * (1 - P)
+
+    with P = cycle_success_prob. The first term is the utility we actually
+    expect to realise; the second charges for the L members' time and
+    goodwill that are burned when the cycle collapses. With no node_p this
+    is exactly cycle_weight, so callers that do not know about reliability
+    behave as before. A cycle whose value is <= 0 is not worth proposing.
+    """
+    total = cycle_weight(G, cycle)
+    if not node_p and default_p <= 0.0:
+        return total
+    prob = cycle_success_prob(cycle, node_p or {}, default_p)
+    return total * prob - length_penalty * len(cycle) * (1.0 - prob)
+
+
 def enumerate_cycles(G, max_len=4, max_cycles=None):
     """
     All simple directed cycles with 2 <= length <= max_len.
@@ -181,11 +209,14 @@ def prune_graph(G, max_out_degree):
     return trim_to_sccs(H)
 
 
-def _rank_key(G, cycle):
-    # Highest utility first; ties go to the fairer cycle (egalitarian score),
-    # then deterministically by member ids.
+def _rank_key(G, cycle, value=None):
+    # Highest value first (utility, or expected value when reliability is in
+    # play); ties go to the fairer cycle (egalitarian score), then
+    # deterministically by member ids.
+    if value is None:
+        value = cycle_weight(G, cycle)
     return (
-        -round(cycle_weight(G, cycle), 9),
+        -round(value, 9),
         -round(egalitarian_score(G, cycle), 9),
         tuple(sorted(cycle)),
     )
@@ -195,9 +226,12 @@ def _rank_key(G, cycle):
 # Selection
 # ------------------------------------------------------------------
 
-def _ilp_pack(G, pool):
-    """Exact max-weight set packing over an already-enumerated pool, or None
-    if PuLP is missing / the pool is too large / the solver fails."""
+def _ilp_pack(G, pool, value_fn=None):
+    """Exact max-value set packing over an already-enumerated pool, or None
+    if PuLP is missing / the pool is too large / the solver fails.
+    value_fn(cycle) defaults to cycle_weight(G, cycle)."""
+    if value_fn is None:
+        value_fn = lambda c: cycle_weight(G, c)
     if not pool or len(pool) > ILP_MAX_POOL:
         return None
     try:
@@ -207,7 +241,7 @@ def _ilp_pack(G, pool):
     try:
         prob = pulp.LpProblem("CYCLE_PACK", pulp.LpMaximize)
         x = [pulp.LpVariable(f"x_{i}", cat="Binary") for i in range(len(pool))]
-        prob += pulp.lpSum(cycle_weight(G, c) * x[i] for i, c in enumerate(pool))
+        prob += pulp.lpSum(value_fn(c) * x[i] for i, c in enumerate(pool))
         by_node = defaultdict(list)
         for i, c in enumerate(pool):
             for u in c:
@@ -232,6 +266,10 @@ def select_cycles(
     max_cycles=None,
     solver="greedy",
     stats=None,
+    node_p=None,
+    default_p=0.0,
+    length_penalty=0.10,
+    cycle_ok=None,
 ):
     """
     Bounded Greedy Cycle Cover with optional AI arbitration.
@@ -253,6 +291,12 @@ def select_cycles(
             over the same pool; no arbitration; falls back to greedy if the
             pool is too large or PuLP is unavailable).
     stats: optional dict, filled with cycles_enumerated, truncated, edges_used.
+    node_p: {user_id: no-show probability}. When given, cycles are scored by
+            cycle_value (expected value) instead of the plain weight sum, for
+            the exact solver AND the greedy sort; cycles with value <= 0 are
+            never proposed. Users missing from node_p get default_p.
+    cycle_ok: optional callable(cycle) -> bool; cycles it rejects are removed
+              from the pool (used for probation rules).
 
     Returns (cycles, remaining_users, decisions) where decisions maps
     frozenset(cycle members) -> details of the AI decision for that cycle.
@@ -276,30 +320,44 @@ def select_cycles(
             f"max_out_degree to keep the search complete."
         )
 
+    use_ev = bool(node_p) or default_p > 0.0
+
+    def value(c):
+        if use_ev:
+            return cycle_value(G, c, node_p, default_p, length_penalty)
+        return cycle_weight(G, c)
+
+    if cycle_ok is not None:
+        pool = [c for c in pool if cycle_ok(c)]
+    if use_ev:
+        pool = [c for c in pool if value(c) > 1e-9]
+
     remaining = set(G.nodes())
 
     # "auto" = exact packing when no AI arbiter is in play, greedy otherwise.
     if solver in ("ilp", "auto") and arbiter is None:
-        packed = _ilp_pack(G, pool)
+        packed = _ilp_pack(G, pool, value)
         if packed is not None:
             # CBC stops at its time limit with its best incumbent, which is
             # not guaranteed to beat greedy; never return something worse.
             greedy, _, _ = select_cycles(
                 G, max_len, solver="greedy", log=lambda *a: None,
                 max_out_degree=max_out_degree, max_cycles=max_cycles,
+                node_p=node_p, default_p=default_p,
+                length_penalty=length_penalty, cycle_ok=cycle_ok,
             )
-            if sum(cycle_weight(G, c) for c in greedy) > sum(
-                cycle_weight(G, c) for c in packed
+            if sum(value(c) for c in greedy) > sum(
+                value(c) for c in packed
             ) + 1e-9:
                 packed = greedy
-            packed.sort(key=lambda c: _rank_key(G, c))
+            packed.sort(key=lambda c: _rank_key(G, c, value(c)))
             for c in packed:
                 remaining -= set(c)
             return packed, remaining, decisions
         log("    ILP unavailable or pool too large; using greedy.")
 
-    ranked = sorted(pool, key=lambda c: _rank_key(G, c))
-    weights = [cycle_weight(G, c) for c in ranked]
+    ranked = sorted(pool, key=lambda c: _rank_key(G, c, value(c)))
+    weights = [value(c) for c in ranked]
     members = [set(c) for c in ranked]
     alive = [True] * len(ranked)
     by_user = defaultdict(list)

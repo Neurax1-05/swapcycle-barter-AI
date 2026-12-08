@@ -175,6 +175,16 @@ service cloud.firestore {
     }
 
     // =========================
+    // RELIABILITY SCORES
+    // Written and read only by the trusted backend (Admin SDK bypasses
+    // rules). No client may read, list or write them: seeing or editing a
+    // score would let people game the matcher.
+    // =========================
+    match /reliability/{userId} {
+      allow read, write: if false;
+    }
+
+    // =========================
     // USERS
     // =========================
     match /users/{userId} {

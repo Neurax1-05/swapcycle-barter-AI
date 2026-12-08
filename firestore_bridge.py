@@ -21,8 +21,20 @@ from bgcc_prototype import (
     find_cycles,
 )
 
-from matching_config import DEFAULT_WEIGHTS, engine_from_env, weights_from_env
+from matching_config import (
+    DEFAULT_RELIABILITY,
+    DEFAULT_WEIGHTS,
+    engine_from_env,
+    weights_from_env,
+)
+from reliability import (
+    fetch_scores,
+    make_cycle_ok,
+    node_probabilities,
+    process_match_outcomes,
+)
 from cycle_arbitration import (
+    cycle_value,
     edge_tiebreak,
     build_context,
     build_labels,
@@ -1632,6 +1644,10 @@ def save_matches(
 
             "status": "pending",
 
+            # Backend-only (rules stop clients from touching it): lets
+            # reliability.process_match_outcomes score this match once.
+            "penaltiesApplied": False,
+
             "exchanges": [
                 {
                     "fromUser": cycle[i],
@@ -2112,7 +2128,13 @@ def sync_listing_statuses(db):
 def housekeeping(db):
     """Run before every matching pass. Never blocks matching."""
 
-    for step in (expire_stale_matches, sync_listing_statuses):
+    # Order matters: expire first, so the matches that just expired are
+    # scored for reliability in the same pass.
+    for step in (
+        expire_stale_matches,
+        process_match_outcomes,
+        sync_listing_statuses,
+    ):
         try:
             step(db)
         except Exception as exc:
@@ -2319,6 +2341,35 @@ def _run_matching_once(
     engine = engine_from_env()
     match_stats = {}
 
+    # Reliability: score every user in the graph, turn it into a no-show
+    # probability, and let select_cycles maximise EXPECTED value. Set
+    # SWAP_RELIABILITY=off to go back to plain weight sums. If the score
+    # read fails we also fall back, rather than guess.
+    node_p = None
+    cycle_ok = None
+    if os.getenv("SWAP_RELIABILITY", "on").strip().lower() not in (
+        "off", "0", "false", "no"
+    ):
+        try:
+            scores = fetch_scores(
+                db, list(graph.nodes()), persist=not dry_run
+            )
+            node_p = node_probabilities(scores)
+            cycle_ok = make_cycle_ok(scores)
+            on_probation = sum(
+                1 for sc in scores.values()
+                if sc < DEFAULT_RELIABILITY.probation_below
+            )
+            print(
+                f"    Reliability scores loaded for {len(scores)} user(s); "
+                f"{on_probation} on probation."
+            )
+        except Exception as exc:
+            print(
+                f"    WARNING: reliability scores unavailable ({exc}); "
+                "using plain weights."
+            )
+
     matched_cycles, _unmatched_users, ai_decisions = select_cycles(
         graph,
         max_len=max_cycle_length,
@@ -2328,6 +2379,9 @@ def _run_matching_once(
         max_cycles=engine.max_cycles,
         solver=engine.solver,
         stats=match_stats,
+        node_p=node_p,
+        length_penalty=DEFAULT_RELIABILITY.length_penalty,
+        cycle_ok=cycle_ok,
     )
 
     # Cycles are enumerated once, inside select_cycles; reuse its count
@@ -2361,6 +2415,11 @@ def _run_matching_once(
             print(
                 f"      Weight: {cycle_weight(graph, cycle):.2f} | "
                 f"Egalitarian: {egalitarian_score(graph, cycle):.2f}"
+                + (
+                    f" | Expected value: "
+                    f"{cycle_value(graph, cycle, node_p, 0.0, DEFAULT_RELIABILITY.length_penalty):.2f}"
+                    if node_p else ""
+                )
             )
 
     else:
