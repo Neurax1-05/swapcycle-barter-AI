@@ -12,7 +12,7 @@ import firebase_admin
 import networkx as nx
 from firebase_admin import credentials, firestore
 
-from ai_preference import normalize_preference
+from ai_preference import NeedsClarification, normalize_preference
 
 from bgcc_prototype import (
     bounded_greedy_cycle_cover,
@@ -664,6 +664,21 @@ def normalize_pending(
 
         if isinstance(error, str):  # skipped, not a failure
             print(f"    {doc_id}: {error}")
+            continue
+
+        if isinstance(error, NeedsClarification):
+            # Not a failure and not worth retrying: tell the user what to fix.
+            # They submit a new, more specific request.
+            try:
+                ref.update(
+                    {
+                        "status": "needs_clarification",
+                        "clarification": error.message,
+                    }
+                )
+            except Exception as exc:
+                print(f"    Could not record clarification for {doc_id}: {exc}")
+            print(f"    {doc_id}: needs clarification ({error.message})")
             continue
 
         attempts = int(preference.get("normalizeAttempts") or 0) + 1
@@ -1946,6 +1961,31 @@ def fetch_locked_state(db):
     return locked_users, locked_listings, completed_cutoffs
 
 
+FAILED_MATCH_STATUSES = ("declined", "expired")
+
+
+def fetch_forbidden_cycles(db):
+    """Member sets of declined / expired matches.
+
+    These exact groups must not be proposed again. Only the GROUP is banned:
+    the members who did nothing wrong stay in the pool and can be matched into
+    other cycles (before this, the same cycle was re-selected every run, its
+    save was skipped because the match id already existed, and its innocent
+    members were consumed by that doomed pick).
+    """
+    banned = set()
+    docs = (
+        db.collection("matches")
+        .where("status", "in", list(FAILED_MATCH_STATUSES))
+        .stream()
+    )
+    for doc in docs:
+        cycle = (doc.to_dict() or {}).get("cycle") or []
+        if len(cycle) >= 2:
+            banned.add(frozenset(cycle))
+    return banned
+
+
 def apply_locks(
     listings,
     preferences,
@@ -2319,6 +2359,14 @@ def _run_matching_once(
     engine = engine_from_env()
     match_stats = {}
 
+    try:
+        forbidden = fetch_forbidden_cycles(db)
+    except Exception as exc:  # never block matching; degrade to old behaviour
+        print(f"    WARNING: could not read declined/expired matches: {exc}")
+        forbidden = set()
+    if forbidden:
+        print(f"    {len(forbidden)} declined/expired group(s) excluded from selection.")
+
     matched_cycles, _unmatched_users, ai_decisions = select_cycles(
         graph,
         max_len=max_cycle_length,
@@ -2328,6 +2376,7 @@ def _run_matching_once(
         max_cycles=engine.max_cycles,
         solver=engine.solver,
         stats=match_stats,
+        forbidden=forbidden,
     )
 
     # Cycles are enumerated once, inside select_cycles; reuse its count

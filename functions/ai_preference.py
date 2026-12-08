@@ -108,6 +108,68 @@ EXPECTED_FIELDS = {
 }
 
 
+import re
+
+MAX_KEYWORDS = 5
+
+# Words that say nothing about WHAT the user wants. A desired_item made only of
+# these ("any electronics", "anything", "something cool") cannot be matched
+# honestly, so the user is asked to be specific instead of silently getting no
+# matches.
+VAGUE_WORDS = {
+    "any", "anything", "something", "stuff", "things", "thing", "whatever",
+    "other", "others", "misc", "general", "item", "items", "gadget", "gadgets",
+    "electronics", "electronic", "clothes", "clothing", "cool", "nice", "good",
+    "random", "some", "a", "an", "the", "of", "or", "and", "kind", "kinds",
+    "sort", "sorts",
+}
+
+
+class NeedsClarification(Exception):
+    """The request is too vague to match. `.message` is shown to the user."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
+def _words(text):
+    return re.findall(r"[a-z0-9]+", str(text).lower())
+
+
+def ground_keywords(result, raw_text):
+    """Keep only keywords the user actually wrote, at most MAX_KEYWORDS.
+
+    The model's keyword list feeds edge scoring directly, so a prompt-injected
+    or over-eager model could widen one user's reach to the whole market
+    (measured: 184 of 200 listings vs 41 for an honest request). A keyword is
+    grounded when every one of its words occurs in the user's own text.
+    Returns the list of dropped keywords (for logging).
+    """
+    text = " ".join(_words(raw_text))
+    kept, dropped = [], []
+    for kw in result.get("keywords", []):
+        words = _words(kw)
+        if words and all(w in text for w in words) and kw not in kept:
+            kept.append(kw)
+        else:
+            dropped.append(kw)
+    result["keywords"] = kept[:MAX_KEYWORDS]
+    dropped += kept[MAX_KEYWORDS:]
+    return dropped
+
+
+def check_specific(result):
+    """Raise NeedsClarification when desired_item says nothing specific."""
+    words = set(_words(result.get("desired_item", "")))
+    if not words or words <= VAGUE_WORDS:
+        category = str(result.get("item_category", "") or "item").strip()
+        raise NeedsClarification(
+            f"Please say what kind of {category} you want "
+            "(for example: phone, headphones, laptop, acoustic guitar)."
+        )
+
+
 def normalize_preference(text):
     """
     Convert natural-language trading preferences into structured JSON.
@@ -371,6 +433,15 @@ def normalize_preference(text):
         if isinstance(reason, str) and urgency != "none"
         else ""
     )
+
+    # ---------------------------------------------------------
+    # Do not trust the model for what the user "wants": ground keywords in
+    # the user's own words and refuse requests that are too vague to match.
+    # ---------------------------------------------------------
+    dropped = ground_keywords(result, text)
+    if dropped:
+        print(f"    Dropped ungrounded/extra keywords: {dropped}")
+    check_specific(result)
 
     # ---------------------------------------------------------
     # Return clean result

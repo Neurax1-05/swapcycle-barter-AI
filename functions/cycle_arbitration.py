@@ -232,6 +232,7 @@ def select_cycles(
     max_cycles=None,
     solver="greedy",
     stats=None,
+    forbidden=None,
 ):
     """
     Bounded Greedy Cycle Cover with optional AI arbitration.
@@ -253,6 +254,11 @@ def select_cycles(
             over the same pool; no arbitration; falls back to greedy if the
             pool is too large or PuLP is unavailable).
     stats: optional dict, filled with cycles_enumerated, truncated, edges_used.
+    forbidden: optional set of frozenset(user ids). Any cycle whose member set
+            is in it is removed from the pool BEFORE selection. Used for
+            declined / expired matches so the same doomed cycle is not
+            re-picked every run (which would keep its innocent members
+            consumed while the save step skips it).
 
     Returns (cycles, remaining_users, decisions) where decisions maps
     frozenset(cycle members) -> details of the AI decision for that cycle.
@@ -263,6 +269,8 @@ def select_cycles(
 
     H = prune_graph(G, max_out_degree)
     pool, truncated = enumerate_cycles_capped(H, max_len, max_cycles)
+    if forbidden:
+        pool = [c for c in pool if frozenset(c) not in forbidden]
     if stats is not None:
         stats.update(
             cycles_enumerated=len(pool),
@@ -287,6 +295,7 @@ def select_cycles(
             greedy, _, _ = select_cycles(
                 G, max_len, solver="greedy", log=lambda *a: None,
                 max_out_degree=max_out_degree, max_cycles=max_cycles,
+                forbidden=forbidden,
             )
             if sum(cycle_weight(G, c) for c in greedy) > sum(
                 cycle_weight(G, c) for c in packed
