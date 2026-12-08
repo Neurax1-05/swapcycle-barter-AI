@@ -39,7 +39,18 @@
 | `algorithm` | Matching algorithm used (e.g. BGCC) |
 | `status` | `pending` → `confirmed` → `completed`; or `declined` (a member said no) or `expired` (set by the backend) |
 | `createdAt` | Timestamp |
+| `penaltiesApplied` | Backend-only. `false` when the match is created; set to `true` (with `penaltiesAppliedAt`) in the same transaction that scores its outcome for `reliability`. Matches without the field are never scored. |
 | `expiresAt` | Deadline for a `pending` match (`MATCH_TTL_HOURS`, default 72). Past it, clients can no longer confirm or decline, and the backend sets `expired`, freeing everyone for the next run |
+
+## `reliability/{uid}` (backend only)
+| Field | Description |
+|---|---|
+| `score` | 0-100, new accounts start at 70. Feeds the no-show probability `p = 0.04 + 0.60 * ((100 - score) / 100) ^ 0.7` and the probation rule (score < 40: only 2-cycles with partners >= 80) |
+| `lastWeeklyAt` | Start of the current passive-recovery week (+1 per full week, only up to 80) |
+| `completed`, `earlyDeclines`, `flakes`, `ghosts` | Counters behind the score |
+| `createdAt`, `updatedAt` | Timestamps |
+
+Score changes: completed swap +5; declined a pending match -3; confirmed and then declined -10; let a pending match expire without confirming -3. Clients have no access (see `firestore.rules`).
 
 ## `users/{uid}`
 | Field | Description |
