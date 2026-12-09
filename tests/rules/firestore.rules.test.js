@@ -476,6 +476,78 @@ describe('users', () => {
 });
 
 // ---------------------------------------------------------------------------
+describe('listing value range and photos', () => {
+  const base = { ownerId: 'alice', status: 'active', item: 'guitar' };
+  const L = 'listings/l1';
+
+  test('a listing without a value is accepted (the backend suggests one)', async () => {
+    await assertSucceeds(setDoc(doc(qiu('alice'), L), base));
+  });
+
+  test('owner may state their own range, marked as user', async () => {
+    await assertSucceeds(setDoc(doc(qiu('alice'), L),
+      { ...base, valueMin: 100, valueMax: 200, valueSource: 'user' }));
+  });
+
+  test('a client cannot claim an AI-sourced or unsourced value', async () => {
+    await assertFails(setDoc(doc(qiu('alice'), L),
+      { ...base, valueMin: 100, valueMax: 200, valueSource: 'ai' }));
+    await assertFails(setDoc(doc(qiu('alice'), L), { ...base, valueMin: 100, valueMax: 200 }));
+  });
+
+  test('range must be numeric, ordered and bounded', async () => {
+    const bad = [
+      { valueMin: 300, valueMax: 200 },
+      { valueMin: -1, valueMax: 200 },
+      { valueMin: 1, valueMax: 1000000 },
+      { valueMin: '100', valueMax: '200' },
+    ];
+    for (const b of bad) {
+      await assertFails(setDoc(doc(qiu('alice'), L), { ...base, ...b, valueSource: 'user' }));
+    }
+  });
+
+  test('a client cannot write valueEstimatedAt', async () => {
+    await assertFails(setDoc(doc(qiu('alice'), L), { ...base, valueEstimatedAt: serverTimestamp() }));
+  });
+
+  test('editing other fields of an AI-valued listing still works', async () => {
+    await seed((db) => setDoc(doc(db, L),
+      { ...base, valueMin: 80, valueMax: 120, valueSource: 'ai' }));
+    await assertSucceeds(updateDoc(doc(qiu('alice'), L), { item: 'acoustic guitar' }));
+  });
+
+  test('owner can override an AI range, but not forge the source back to ai', async () => {
+    await seed((db) => setDoc(doc(db, L),
+      { ...base, valueMin: 80, valueMax: 120, valueSource: 'ai' }));
+    await assertSucceeds(updateDoc(doc(qiu('alice'), L),
+      { valueMin: 150, valueMax: 250, valueSource: 'user' }));
+    await assertFails(updateDoc(doc(qiu('alice'), L),
+      { valueMin: 1, valueMax: 2, valueSource: 'ai' }));
+  });
+
+  test('changing the range without taking ownership of it is refused', async () => {
+    await seed((db) => setDoc(doc(db, L),
+      { ...base, valueMin: 80, valueMax: 120, valueSource: 'ai' }));
+    await assertFails(updateDoc(doc(qiu('alice'), L), { valueMin: 1000, valueMax: 2000 }));
+  });
+
+  test('at most 3 photos', async () => {
+    const u = (n) => Array.from({ length: n }, (_, i) => `https://example.com/${i}.jpg`);
+    await assertSucceeds(setDoc(doc(qiu('alice'), L), { ...base, photoUrls: u(3) }));
+    await assertFails(setDoc(doc(qiu('alice'), 'listings/l2'), { ...base, photoUrls: u(4) }));
+  });
+});
+
+describe('graphCache', () => {
+  test('clients cannot read or write the incremental graph cache', async () => {
+    await seed((db) => setDoc(doc(db, 'graphCache/b0'), { buyers: {} }));
+    await assertFails(getDoc(doc(qiu('alice'), 'graphCache/b0')));
+    await assertFails(setDoc(doc(qiu('alice'), 'graphCache/b0'), { buyers: {} }));
+    await assertFails(setDoc(doc(qiu('alice'), 'graphCache/meta'), { config: 'x' }));
+  });
+});
+
 describe('reliability', () => {
   test('clients cannot read or write reliability scores', async () => {
     await seed((db) => setDoc(doc(db, 'reliability/alice'), { score: 70 }));

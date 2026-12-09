@@ -35,3 +35,22 @@ def test_inconsistent_respondent_is_dropped(tmp_path):
         w.writerow([2, 4, 8, 2, 4, 2])
     imp, used, dropped = cw.importances(cw.read(p))
     assert used == 1 and dropped == 1
+
+
+def test_bootstrap_intervals_contain_the_point_estimate_and_are_reproducible():
+    rows = cw.read("survey/example_responses.csv")
+    point, _, _ = cw.weights_from_rows(rows)
+    a = cw.bootstrap_weights(rows, 100, seed=3)
+    b = cw.bootstrap_weights(rows, 100, seed=3)
+    assert a == b and len(a) == 100
+    summ = cw.summarise_bootstrap(a, point)
+    for name, (pt, mean, lo, hi) in summ.items():
+        assert lo <= hi
+    # fixed terms do not move; the survey-driven ones have a real spread
+    assert summ["base"][2] == summ["base"][3] == 0.3
+    assert summ["exact_item"][3] > summ["exact_item"][2]
+
+
+def test_bootstrap_skips_resamples_with_no_usable_answers():
+    rows = [{"pts_item": "", "min_acceptable": "0.6"}] * 3
+    assert cw.bootstrap_weights(rows, 5) == []

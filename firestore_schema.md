@@ -18,6 +18,9 @@
 | `condition` | Item condition (fair / good / like_new / new) |
 | `status` | `active` (set by the app) → `in_trade` while in a pending/confirmed match → `traded` once the match completes. The backend sets the last two; owners can only edit or delete an `active` listing. A declined or expired match puts the listing back to `active`. |
 | `createdAt` | Listing creation timestamp |
+| `valueMin`, `valueMax` | Value range in RM (0..100000, min <= max). Suggested by the backend (`valueSource: 'ai'`) when the listing has none; the owner can override it (`valueSource: 'user'`), which the backend never overwrites. Clients can only write source `user` |
+| `valueSource`, `valueEstimatedAt` | Who set the range; `valueEstimatedAt` is backend-only |
+| `photoUrls` | Optional list of up to 3 https photo URLs (upload UI not built yet) |
 
 ## `preferences/{preferenceId}`
 | Field | Description |
@@ -49,8 +52,14 @@
 | `lastWeeklyAt` | Start of the current passive-recovery week (+1 per full week, only up to 80) |
 | `completed`, `earlyDeclines`, `flakes`, `ghosts` | Counters behind the score |
 | `createdAt`, `updatedAt` | Timestamps |
+| `highUrgencyAt` | Last time this user got the 'high' urgency boost; a new 'high' within 30 days counts as medium |
 
 Score changes: completed swap +5; declined a pending match -3; confirmed and then declined -10; let a pending match expire without confirming -3. Clients have no access (see `firestore.rules`).
+
+## `graphCache/{meta | b0..b63 | l0..l63}` (backend only)
+Incremental-matching cache. `b{n}`: per-buyer `{sig, edges:[[seller, listingId, weight]...]}`; `l{n}`: listing signatures; `meta`: version, shard count, config fingerprint (weights + scoring-code hash, so a code or weight change forces one full rebuild). Safe to delete at any time. Clients have no access.
+
+Preferences replaced by a newer processed one get `status: 'superseded'` (backend only), so the matcher stops re-reading history.
 
 ## `users/{uid}`
 | Field | Description |

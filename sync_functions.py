@@ -24,6 +24,11 @@ FILES = [
     "cycle_arbitration.py",
     "matching_config.py",
     "reliability.py",
+    "urgency.py",
+    "prompt_safety.py",
+    "incremental_graph.py",
+    "listing_value.py",
+    "fairness.py",
 ]
 
 

@@ -121,3 +121,26 @@ class ReliabilityConfig:
 
 
 DEFAULT_RELIABILITY = ReliabilityConfig()
+
+
+@dataclass(frozen=True)
+class UrgencyConfig:
+    """Urgency is self-reported, so it may only NUDGE the optimiser: each
+    edge out of an urgent user is multiplied by 1 + max_boost * fraction.
+    It can reorder near-ties but can never create a cycle or beat a clearly
+    better one (max_boost is deliberately small)."""
+
+    max_boost: float = 0.10
+    low: float = 0.33
+    medium: float = 0.67
+    high: float = 1.0
+    # 'high' may be claimed once per window; inside it, it counts as medium.
+    high_cooldown_days: float = 30.0
+
+    def fraction(self, level):
+        return {"low": self.low, "medium": self.medium, "high": self.high}.get(
+            str(level).strip().lower(), 0.0
+        )
+
+
+DEFAULT_URGENCY = UrgencyConfig()

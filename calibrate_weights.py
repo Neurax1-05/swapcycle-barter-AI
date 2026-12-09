@@ -96,11 +96,50 @@ def to_weights(imp, base=0.30, threshold=None):
     )
 
 
+def weights_from_rows(rows, base=0.30):
+    imp, used, dropped = importances(rows)
+    thr = [float(r["min_acceptable"]) for r in rows
+           if r.get("min_acceptable") not in (None, "")]
+    return to_weights(imp, base, sum(thr) / len(thr) if thr else None), used, dropped
+
+
+def bootstrap_weights(rows, n=1000, base=0.30, seed=0):
+    """Resample respondents with replacement n times and recalibrate each
+    time. Returns the list of EdgeWeights; resamples with no usable answers
+    are skipped. With few respondents the spread is wide, which is the point:
+    it shows how much of the result is survey noise."""
+    import random
+    r = random.Random(seed)
+    out = []
+    for _ in range(n):
+        sample = [rows[r.randrange(len(rows))] for _ in rows]
+        try:
+            out.append(weights_from_rows(sample, base)[0])
+        except SystemExit:
+            continue
+    return out
+
+
+def summarise_bootstrap(samples, point):
+    """{weight: (point, mean, lo95, hi95)} from bootstrap_weights output."""
+    res = {}
+    for f in asdict(point):
+        vals = sorted(getattr(w, f) for w in samples)
+        if not vals:
+            continue
+        lo = vals[int(0.025 * (len(vals) - 1))]
+        hi = vals[int(round(0.975 * (len(vals) - 1)))]
+        res[f] = (getattr(point, f), sum(vals) / len(vals), lo, hi)
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("csv")
     ap.add_argument("--base", type=float, default=0.30)
     ap.add_argument("--out", default="calibrated_weights.json")
+    ap.add_argument("--bootstrap", type=int, default=0,
+                    help="also print 95%% intervals from N respondent resamples")
     a = ap.parse_args()
     rows = read(a.csv)
     imp, used, dropped = importances(rows)
@@ -111,6 +150,11 @@ def main():
     print("EdgeWeights:", json.dumps(asdict(w), indent=2))
     Path(a.out).write_text(json.dumps(asdict(w), indent=2))
     print(f"saved {a.out}; load with EdgeWeights(**json.load(open('{a.out}')))")
+    if a.bootstrap:
+        samples = bootstrap_weights(rows, a.bootstrap, a.base)
+        print(f"\n95% bootstrap intervals ({len(samples)} resamples of {len(rows)} respondents):")
+        for name, (pt, mean, lo, hi) in summarise_bootstrap(samples, w).items():
+            print(f"  {name:<24}{pt:>7.3f}  [{lo:.3f}, {hi:.3f}]")
 
 
 if __name__ == "__main__":

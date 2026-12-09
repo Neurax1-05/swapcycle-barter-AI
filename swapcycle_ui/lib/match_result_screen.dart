@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import 'chat_screen.dart';
+import 'fairness_badge.dart';
 import 'main.dart' show Listing;
 import 'profile_screen.dart';
 import 'review_widgets.dart';
@@ -409,6 +410,13 @@ class _MatchCardState extends State<MatchCard> {
                           '• ${l.item} (${l.brand}) — from ${nameOf(l.owner)}',
                         ),
                       ),
+                    ),
+
+                    FairnessBadge(
+                      exchanges:
+                          widget.data['exchanges'] as List? ?? const [],
+                      listings: listings,
+                      myUid: _myUid,
                     ),
 
                     const SizedBox(height: 12),

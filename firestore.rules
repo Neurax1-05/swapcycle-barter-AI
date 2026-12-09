@@ -13,6 +13,28 @@ service cloud.firestore {
     // =========================
     // LISTINGS
     // =========================
+
+    // Value range (RM) used for the fairness number. The backend suggests it
+    // (valueSource 'ai'); the owner may override it, which always wins
+    // (valueSource 'user'). A client can only ever write source 'user', and
+    // cannot touch valueEstimatedAt.
+    function validRange(d) {
+      return d.valueMin is number && d.valueMax is number
+        && d.valueMin >= 0 && d.valueMax >= d.valueMin
+        && d.valueMax <= 100000;
+    }
+
+    function validPhotos(d) {
+      return !('photoUrls' in d)
+        || (d.photoUrls is list && d.photoUrls.size() <= 3);
+    }
+
+    function valueUnchanged(newD, oldD) {
+      return newD.get('valueMin', null) == oldD.get('valueMin', null)
+        && newD.get('valueMax', null) == oldD.get('valueMax', null)
+        && newD.get('valueSource', null) == oldD.get('valueSource', null);
+    }
+
     match /listings/{listingId} {
 
       allow read: if isQiuUser();
@@ -21,7 +43,18 @@ service cloud.firestore {
       // the backend (admin SDK), never by a client.
       allow create: if isQiuUser()
         && request.resource.data.ownerId == request.auth.uid
-        && request.resource.data.status == 'active';
+        && request.resource.data.status == 'active'
+        && !('valueEstimatedAt' in request.resource.data)
+        && validPhotos(request.resource.data)
+        && (
+          // no value given: the backend will suggest one
+          (!('valueMin' in request.resource.data)
+            && !('valueMax' in request.resource.data)
+            && !('valueSource' in request.resource.data))
+          // or the owner states their own
+          || (validRange(request.resource.data)
+            && request.resource.data.get('valueSource', '') == 'user')
+        );
 
       // Owners can edit or remove a listing only while it is 'active', so an
       // item cannot be changed or pulled out from under a trade in progress.
@@ -29,7 +62,15 @@ service cloud.firestore {
         && resource.data.ownerId == request.auth.uid
         && request.resource.data.ownerId == request.auth.uid
         && resource.data.get('status', 'active') == 'active'
-        && request.resource.data.get('status', 'active') == 'active';
+        && request.resource.data.get('status', 'active') == 'active'
+        && request.resource.data.get('valueEstimatedAt', null)
+             == resource.data.get('valueEstimatedAt', null)
+        && validPhotos(request.resource.data)
+        && (
+          valueUnchanged(request.resource.data, resource.data)
+          || (validRange(request.resource.data)
+            && request.resource.data.get('valueSource', '') == 'user')
+        );
 
       allow delete: if isQiuUser()
         && resource.data.ownerId == request.auth.uid
@@ -181,6 +222,15 @@ service cloud.firestore {
     // score would let people game the matcher.
     // =========================
     match /reliability/{userId} {
+      allow read, write: if false;
+    }
+
+    // =========================
+    // GRAPH CACHE (incremental matching)
+    // Backend only. A client that could write it could plant edges that the
+    // next matching run would trust.
+    // =========================
+    match /graphCache/{docId} {
       allow read, write: if false;
     }
 

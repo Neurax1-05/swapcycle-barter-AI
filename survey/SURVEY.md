@@ -68,3 +68,14 @@ allocation and AHP pairwise comparison (Saaty, 1980); respondents with
 consistency ratio > 0.2 were excluded. The additive form follows
 multi-attribute utility theory (Keeney & Raiffa, 1976)." Verify both
 references against the originals before citing.
+
+## After collecting responses (fix 9)
+```
+python calibrate_weights.py survey/responses.csv --bootstrap 1000
+python experiments/calibration_sensitivity.py survey/responses.csv --boot 200
+```
+The first prints the calibrated weights with 95% bootstrap intervals; the
+second shows whether resampling the respondents changes who gets matched
+(Jaccard near 1 = survey noise barely matters). Report both, plus the
+number of respondents and dropped AHP answers. `survey/example_responses.csv`
+is a 3-row format example, NOT data: do not report numbers from it.
