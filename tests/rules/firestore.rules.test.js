@@ -240,9 +240,22 @@ describe('matches', () => {
     }));
   });
 
-  test('a participant can decline a pending trade', async () => {
+  test('a decline must name the decliner', async () => {
     await seedMatch();
-    await assertSucceeds(updateDoc(doc(qiu('alice'), MATCH), { status: 'declined' }));
+    await assertFails(updateDoc(doc(qiu('alice'), MATCH), { status: 'declined' }));
+  });
+
+  test('confirmations and receipts can only be true', async () => {
+    await seedMatch();
+    await assertFails(updateDoc(doc(qiu('alice'), MATCH), { 'confirmations.alice': false }));
+    await assertFails(updateDoc(doc(qiu('alice'), MATCH), { 'confirmations.alice': 'yes' }));
+    await seedMatch({ status: 'confirmed' });
+    await assertFails(updateDoc(doc(qiu('alice'), MATCH), { 'receipts.alice': false }));
+  });
+
+  test('a confirmed trade cannot go back to pending', async () => {
+    await seedMatch({ status: 'confirmed', confirmations: { alice: true, bob: true, carol: true } });
+    await assertFails(updateDoc(doc(qiu('alice'), MATCH), { status: 'pending' }));
   });
 
   test('a decliner can record themselves as declinedBy', async () => {
@@ -359,6 +372,28 @@ describe('private chat', () => {
   test('location messages need numeric coordinates', async () => {
     await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob')), text('alice', { type: 'location', lat: 'x', lng: 'y' })));
     await assertSucceeds(setDoc(doc(qiu('alice'), chat('alice_bob', 'm2')), text('alice', { type: 'location', lat: 4.59, lng: 101.09 })));
+  });
+
+  test('chat is closed once the match is declined, expired or completed', async () => {
+    for (const status of ['declined', 'expired', 'completed']) {
+      await seedMatch({ status });
+      await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob', `c-${status}`)), text('alice')));
+    }
+  });
+
+  test('messages are size-limited, whitelisted and server-timestamped', async () => {
+    const a = qiu('alice');
+    await assertFails(setDoc(doc(a, chat('alice_bob', 'big1')), text('alice', { text: 'x'.repeat(2001) })));
+    await assertFails(setDoc(doc(a, chat('alice_bob', 'big2')),
+      text('alice', { type: 'image', imageBase64: 'x'.repeat(850001) })));
+    await assertFails(setDoc(doc(a, chat('alice_bob', 'extra')), text('alice', { junk: 1 })));
+    await assertFails(setDoc(doc(a, chat('alice_bob', 'time')),
+      text('alice', { createdAt: Timestamp.fromDate(new Date('2000-01-01')) })));
+    await assertFails(setDoc(doc(a, chat('alice_bob', 'empty')), text('alice', { text: '' })));
+  });
+
+  test('both chat participants must be in the cycle', async () => {
+    await assertFails(setDoc(doc(qiu('alice'), chat('alice_dave', 'x1')), text('alice')));
   });
 
   test('messages cannot be edited or deleted', async () => {

@@ -15,7 +15,7 @@ import traceback
 
 import firebase_admin
 from firebase_admin import firestore
-from firebase_functions import firestore_fn, identity_fn, options
+from firebase_functions import firestore_fn, identity_fn, options, scheduler_fn
 from firebase_functions.https_fn import HttpsError
 from firebase_functions.identity_fn import (
     AuthBlockingEvent,
@@ -60,30 +60,39 @@ def restrict_sign_in_domain(event: AuthBlockingEvent) -> BeforeSignInResponse | 
 
 
 # ------------------------------------------------------------------
-# 2. Matching trigger
+# 2. Matching triggers
 # ------------------------------------------------------------------
-
-# Trigger on CREATE only, never on write: the pipeline itself updates
-# preference documents (pending -> processed), and a write trigger would
-# fire again on its own updates. Clients cannot edit preferences (see
-# firestore.rules), so "created" covers every new request.
 #
-# max_instances=1 keeps runs one at a time, so two preferences created
-# together cannot produce overlapping matching runs.
-@firestore_fn.on_document_created(
-    document="preferences/{prefId}",
-    region="asia-southeast1",  # same region as the Firestore database
+# Every trigger runs the same pipeline (firestore_bridge.run_matching).
+# The pipeline's own housekeeping expires stale matches, scores
+# reliability and syncs listing statuses, so *anything* that can change who
+# should be matched has to start a run, otherwise it is never picked up:
+#
+#   * new preference          -> someone wants something
+#   * new listing             -> something new is on offer
+#   * match declined/expired/completed -> people and items are freed
+#   * every 5 minutes         -> pending matches past `expiresAt` expire
+#                                even when nobody does anything
+#
+# max_instances=1 keeps runs one at a time on top of the Firestore run lock,
+# so simultaneous triggers cannot produce overlapping matching runs.
+
+REGION = "asia-southeast1"  # same region as the Firestore database
+
+# Match statuses that free people up again or finish a trade.
+TRIGGER_STATUSES = ("declined", "expired", "completed")
+
+_RUN_OPTIONS = dict(
+    region=REGION,
     secrets=["OPENROUTER_API_KEY"],
     timeout_sec=300,
     memory=options.MemoryOption.MB_512,
     max_instances=1,
 )
-def run_matching_on_preference_create(
-    event: firestore_fn.Event[firestore_fn.DocumentSnapshot | None],
-) -> None:
-    pref_id = event.params.get("prefId")
-    print(f"New preference {pref_id}: running matching pipeline")
 
+
+def _run_matching(reason: str) -> None:
+    print(f"{reason}: running matching pipeline")
     try:
         # Imported here so a problem in the engine shows up in this
         # function's logs instead of breaking every function at load time.
@@ -91,8 +100,59 @@ def run_matching_on_preference_create(
 
         summary = firestore_bridge.run_matching(firestore.client())
         print(f"Matching finished: {summary}")
-
     except Exception:
         print("Matching run failed:")
         print(traceback.format_exc())
         raise
+
+
+# Trigger on CREATE only, never on write: the pipeline itself updates
+# preference documents (pending -> processed), and a write trigger would
+# fire again on its own updates. Clients cannot edit preferences (see
+# firestore.rules), so "created" covers every new request.
+@firestore_fn.on_document_created(document="preferences/{prefId}", **_RUN_OPTIONS)
+def run_matching_on_preference_create(
+    event: firestore_fn.Event[firestore_fn.DocumentSnapshot | None],
+) -> None:
+    _run_matching(f"New preference {event.params.get('prefId')}")
+
+
+# Listings are only ever created by clients; the pipeline edits them
+# (status, value estimate) but never creates them, so this cannot loop.
+@firestore_fn.on_document_created(document="listings/{listingId}", **_RUN_OPTIONS)
+def run_matching_on_listing_create(
+    event: firestore_fn.Event[firestore_fn.DocumentSnapshot | None],
+) -> None:
+    _run_matching(f"New listing {event.params.get('listingId')}")
+
+
+def should_trigger_on_match_change(before: dict | None, after: dict | None) -> bool:
+    """True only when a match's *status* just moved into a freeing/finished
+    state. Ignoring other edits matters: the pipeline writes to matches too
+    (e.g. `penaltiesApplied`), and reacting to those would loop."""
+    before_status = (before or {}).get("status")
+    after_status = (after or {}).get("status")
+    return before_status != after_status and after_status in TRIGGER_STATUSES
+
+
+@firestore_fn.on_document_updated(document="matches/{matchId}", **_RUN_OPTIONS)
+def run_matching_on_match_change(
+    event: firestore_fn.Event[firestore_fn.Change[firestore_fn.DocumentSnapshot | None]],
+) -> None:
+    before = event.data.before.to_dict() if event.data.before else None
+    after = event.data.after.to_dict() if event.data.after else None
+    if not should_trigger_on_match_change(before, after):
+        return
+    _run_matching(f"Match {event.params.get('matchId')} became {after.get('status')}")
+
+
+# Needs Cloud Scheduler (Blaze plan). Without this, a pending match whose
+# deadline passes stays 'pending' until some unrelated trigger happens to
+# run the housekeeping, and its members stay locked out of new matches.
+@scheduler_fn.on_schedule(
+    schedule="every 5 minutes",
+    **{k: v for k, v in _RUN_OPTIONS.items() if k != "max_instances"},
+    max_instances=1,
+)
+def run_matching_scheduled(event: scheduler_fn.ScheduledEvent) -> None:
+    _run_matching("Scheduled sweep")

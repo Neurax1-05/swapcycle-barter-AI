@@ -23,6 +23,27 @@ Python tests: 213 passing (was 151). New test files:
 - New tests: `test_expected_value.py`, `test_reliability.py`,
   `test_reliability_wiring.py`.
 
+## Review fixes: triggers and rules (fixes 10-12)
+- `functions/main.py`: the deployed function used to run only when a
+  preference was created, so new listings, declined/expired/completed matches
+  and stale pending matches were never picked up in production (only
+  `local_listener.py` did). Added `on_document_created` for `listings`,
+  `on_document_updated` for `matches` (only when `status` changes into
+  declined/expired/completed, so the pipeline's own writes cannot loop) and a
+  5-minute `on_schedule` sweep so pending matches expire on time. The
+  scheduler needs the Blaze plan.
+- `firestore.rules`, matches: only forward status transitions
+  (pending -> confirmed|declined, confirmed -> completed|declined; never back
+  to pending); `confirmations`/`receipts` values must be `true`; a decline
+  must set `declinedBy` to the decliner.
+- `firestore.rules`, chat: only while the match is pending/confirmed; both
+  chat participants must be in the cycle; field whitelist; `createdAt` must be
+  the server time; text <= 2000 chars; image base64 <= 850,000 chars.
+  Images are still base64 in Firestore (Storage migration not done).
+- Tests: `tests/test_function_triggers.py`, new cases in
+  `tests/rules/firestore.rules.test.js`. The rules tests were written but
+  NOT run (the emulator could not be downloaded).
+
 ## Urgency as a bounded multiplier; AI explains only (fix 3)
 - `urgency.py` (new): edges out of an urgent user are multiplied by
   `1 + 0.10 * {low .33, medium .67, high 1}` (`UrgencyConfig`); the original
