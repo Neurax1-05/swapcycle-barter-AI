@@ -182,6 +182,15 @@ class _MatchCardState extends State<MatchCard> {
     return null;
   }
 
+  /// The person I give my item to (my other neighbour in the cycle).
+  String? get _receiverUid {
+    final n = _cycle.length;
+    final i = _cycle.indexOf(_myUid);
+    if (n < 2 || i < 0) return null;
+    final other = _cycle[(i - 1 + n) % n];
+    return other == _giverUid ? null : other; // 2-cycle: same person
+  }
+
   /// The person who gives ME my item.
   String? get _giverUid {
     final toUser = _myExchange?['toUser'];
@@ -342,6 +351,7 @@ class _MatchCardState extends State<MatchCard> {
     final aiAdjustment = (ai?['suggested_adjustment'] as String?)?.trim();
 
     final giver = _giverUid;
+    final receiver = _receiverUid;
 
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 8),
@@ -501,6 +511,15 @@ class _MatchCardState extends State<MatchCard> {
                   myUid: _myUid,
                   giverUid: giver,
                   giverName: _nameOf(giver),
+                ),
+              ],
+              if (receiver != null) ...[
+                const SizedBox(height: 8),
+                _ReviewSection(
+                  matchId: widget.matchId,
+                  myUid: _myUid,
+                  giverUid: receiver,
+                  giverName: _nameOf(receiver),
                 ),
               ],
             ] else if (status == 'confirmed') ...[
@@ -678,8 +697,9 @@ class _ReviewSection extends StatelessWidget {
     required this.giverName,
   });
 
-  // One review per match per reviewer (the rules enforce this id format).
-  String get _reviewId => '${matchId}_$myUid';
+  // One review per reviewer per neighbour (the rules enforce this id format).
+  // (giverUid is simply "the person being reviewed".)
+  String get _reviewId => '${matchId}_${myUid}_$giverUid';
 
   Future<void> _rate(BuildContext context) async {
     final input = await showDialog<_ReviewInput>(

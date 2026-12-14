@@ -34,6 +34,7 @@ const qiu = (uid) =>
 
 const seed = (fn) => env.withSecurityRulesDisabled((ctx) => fn(ctx.firestore()));
 
+const GOOD = { item: 'guitar', category: 'guitar', brand: '', condition: 'good' };
 const MATCH = 'matches/m1';
 const CYCLE = ['alice', 'bob', 'carol'];
 
@@ -91,7 +92,7 @@ describe('authentication', () => {
 // ---------------------------------------------------------------------------
 describe('listings', () => {
   test('owner can create their own listing', async () => {
-    await assertSucceeds(setDoc(doc(qiu('alice'), 'listings/l1'), { ownerId: 'alice', status: 'active' }));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'listings/l1'), { ownerId: 'alice', status: 'active', ...GOOD }));
   });
 
   test('cannot create a listing owned by someone else', async () => {
@@ -119,7 +120,7 @@ describe('listings', () => {
   });
 
   test('owner cannot set the trade status themselves', async () => {
-    await seed((db) => setDoc(doc(db, 'listings/l1'), { ownerId: 'alice', item: 'guitar', status: 'active' }));
+    await seed((db) => setDoc(doc(db, 'listings/l1'), { ownerId: 'alice', ...GOOD, status: 'active' }));
     await assertFails(updateDoc(doc(qiu('alice'), 'listings/l1'), { status: 'in_trade' }));
     await assertFails(updateDoc(doc(qiu('alice'), 'listings/l1'), { status: 'traded' }));
     await assertSucceeds(updateDoc(doc(qiu('alice'), 'listings/l1'), { item: 'better guitar' }));
@@ -163,9 +164,24 @@ describe('preferences', () => {
   });
 
   test('preferences cannot be edited or deleted by clients', async () => {
-    await seed((db) => setDoc(doc(db, 'preferences/p1'), { userId: 'alice' }));
+    await seed((db) => setDoc(doc(db, 'preferences/p1'), { userId: 'alice', status: 'processed' }));
     await assertFails(updateDoc(doc(qiu('alice'), 'preferences/p1'), { rawText: 'x' }));
+    await assertFails(updateDoc(doc(qiu('alice'), 'preferences/p1'), { status: 'pending' }));
     await assertFails(deleteDoc(doc(qiu('alice'), 'preferences/p1')));
+  });
+
+  test('the owner can cancel a want, nobody else can', async () => {
+    await seed((db) => setDoc(doc(db, 'preferences/p1'), { userId: 'alice', status: 'processed' }));
+    await assertFails(updateDoc(doc(qiu('bob'), 'preferences/p1'), { status: 'cancelled' }));
+    await assertSucceeds(updateDoc(doc(qiu('alice'), 'preferences/p1'), { status: 'cancelled' }));
+  });
+
+  test('listing text is bounded', async () => {
+    const ok = { ownerId: 'alice', status: 'active', ...GOOD };
+    await assertFails(setDoc(doc(qiu('alice'), 'listings/s1'), { ...ok, item: 'x'.repeat(81) }));
+    await assertFails(setDoc(doc(qiu('alice'), 'listings/s2'), { ...ok, condition: 'mint' }));
+    await assertFails(setDoc(doc(qiu('alice'), 'listings/s3'), { ...ok, item: '' }));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'listings/s4'), ok));
   });
 });
 
@@ -399,6 +415,10 @@ describe('private chat', () => {
   test('messages cannot be edited or deleted', async () => {
     await assertSucceeds(setDoc(doc(qiu('alice'), chat('alice_bob')), text('alice')));
     await assertFails(updateDoc(doc(qiu('alice'), chat('alice_bob')), { text: 'edited' }));
+    // soft delete: only the sender, only the 'removed' flag
+    await assertFails(updateDoc(doc(qiu('bob'), chat('alice_bob')), { removed: true }));
+    await assertFails(updateDoc(doc(qiu('alice'), chat('alice_bob')), { removed: false }));
+    await assertSucceeds(updateDoc(doc(qiu('alice'), chat('alice_bob')), { removed: true }));
     await assertFails(deleteDoc(doc(qiu('alice'), chat('alice_bob'))));
   });
 });
@@ -417,15 +437,15 @@ describe('reviews', () => {
 
   test('a review is allowed after the trade is completed', async () => {
     await seedMatch({ status: 'completed' });
-    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob')));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob')));
   });
 
   test('a review is rejected before the trade is completed', async () => {
     await seedMatch({ status: 'confirmed' });
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob')));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob')));
   });
 
-  test('the document id must be matchId_reviewerUid', async () => {
+  test('the document id must be matchId_reviewerUid_revieweeUid', async () => {
     await seedMatch({ status: 'completed' });
     await assertFails(setDoc(doc(qiu('alice'), 'reviews/whatever'), review('alice', 'bob')));
     await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_bob'), review('alice', 'bob')));
@@ -433,50 +453,68 @@ describe('reviews', () => {
 
   test('cannot review as someone else or rate yourself', async () => {
     await seedMatch({ status: 'completed' });
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('bob', 'carol')));
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'alice')));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('bob', 'carol')));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'alice')));
   });
 
   test('only cycle members can review or be reviewed', async () => {
     await seedMatch({ status: 'completed' });
     await assertFails(setDoc(doc(qiu('dave'), 'reviews/m1_dave'), review('dave', 'bob')));
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'dave')));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'dave')));
   });
 
   test('rating must be an integer from 1 to 5', async () => {
     await seedMatch({ status: 'completed' });
     for (const bad of [0, 6, 3.5, '5']) {
-      await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob', { rating: bad })));
+      await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob', { rating: bad })));
     }
   });
 
   test('comment is capped at 300 characters', async () => {
     await seedMatch({ status: 'completed' });
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob', { comment: 'x'.repeat(301) })));
-    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob', { comment: 'x'.repeat(300) })));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob', { comment: 'x'.repeat(301) })));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob', { comment: 'x'.repeat(300) })));
   });
 
   test('createdAt must be the server time', async () => {
     await seedMatch({ status: 'completed' });
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'),
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'),
       review('alice', 'bob', { createdAt: Timestamp.fromDate(new Date('2020-01-01')) })));
   });
 
   test('unknown fields are rejected', async () => {
     await seedMatch({ status: 'completed' });
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob', { admin: true })));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob', { admin: true })));
   });
 
   test('reviews are permanent: no edits, no deletes', async () => {
     await seedMatch({ status: 'completed' });
-    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob')));
-    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice'), review('alice', 'bob', { rating: 1 })));
-    await assertFails(deleteDoc(doc(qiu('alice'), 'reviews/m1_alice')));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob')));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob', { rating: 1 })));
+    await assertFails(deleteDoc(doc(qiu('alice'), 'reviews/m1_alice_bob')));
+  });
+
+  test('you can review each neighbour, but not someone you did not swap with', async () => {
+    // cycle alice -> bob -> carol -> dave -> (alice)
+    await seedMatch({
+      status: 'completed',
+      cycle: ['alice', 'bob', 'carol', 'dave'],
+      reviewPairs: ['alice>bob', 'bob>alice', 'bob>carol', 'carol>bob',
+                    'carol>dave', 'dave>carol', 'dave>alice', 'alice>dave'],
+    });
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice_bob'), review('alice', 'bob')));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'reviews/m1_alice_dave'), review('alice', 'dave')));
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_carol'), review('alice', 'carol')));
+  });
+
+  test('the id must name the reviewee', async () => {
+    await seedMatch({ status: 'completed' });
+    await assertFails(setDoc(doc(qiu('alice'), 'reviews/m1_alice_carol'), review('alice', 'bob')));
   });
 
   test('any QIU user can read reviews', async () => {
-    await seed((db) => setDoc(doc(db, 'reviews/m1_alice'), { revieweeId: 'bob', rating: 4 }));
-    await assertSucceeds(getDoc(doc(qiu('dave'), 'reviews/m1_alice')));
+    await seed((db) => setDoc(doc(db, 'reviews/m1_alice_bob'), { revieweeId: 'bob', rating: 4 }));
+    await assertSucceeds(getDoc(doc(qiu('dave'), 'reviews/m1_alice_bob')));
   });
 });
 
@@ -502,6 +540,15 @@ describe('users', () => {
     await assertFails(getDocs(collection(qiu('alice'), 'users')));
   });
 
+  test('profile photos must be Google-hosted', async () => {
+    const put = (extra) => setDoc(doc(qiu('alice'), 'users/alice'), { displayName: 'Alice', ...extra });
+    await assertSucceeds(put({ photoUrl: 'https://lh3.googleusercontent.com/a/abc=s96-c' }));
+    await assertSucceeds(put({ photoUrl: '' }));
+    await assertFails(put({ photoUrl: 'https://evil.example/track.png?u=alice' }));
+    await assertFails(put({ photoUrl: 'http://lh3.googleusercontent.com/a/abc' }));
+    await assertFails(put({ displayName: 'x'.repeat(101) }));
+  });
+
   test('the email cannot be stored on a profile', async () => {
     await assertFails(setDoc(doc(qiu('alice'), 'users/alice'),
       { displayName: 'Alice', email: 'alice@qiu.edu.my' }));
@@ -512,7 +559,7 @@ describe('users', () => {
 
 // ---------------------------------------------------------------------------
 describe('listing value range and photos', () => {
-  const base = { ownerId: 'alice', status: 'active', item: 'guitar' };
+  const base = { ownerId: 'alice', status: 'active', ...GOOD };
   const L = 'listings/l1';
 
   test('a listing without a value is accepted (the backend suggests one)', async () => {

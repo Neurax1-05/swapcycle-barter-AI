@@ -29,6 +29,15 @@ service cloud.firestore {
         || (d.photoUrls is list && d.photoUrls.size() <= 3);
     }
 
+    // Bounded free text, so a title cannot be stuffed with other people's
+    // search terms and a document cannot be made huge.
+    function validListingText(d) {
+      return d.item is string && d.item.size() > 0 && d.item.size() <= 80
+        && d.get('brand', '') is string && d.get('brand', '').size() <= 40
+        && d.category is string && d.category.size() <= 40
+        && d.condition in ['new', 'like new', 'good', 'fair', 'poor'];
+    }
+
     function valueUnchanged(newD, oldD) {
       return newD.get('valueMin', null) == oldD.get('valueMin', null)
         && newD.get('valueMax', null) == oldD.get('valueMax', null)
@@ -46,6 +55,7 @@ service cloud.firestore {
         && request.resource.data.status == 'active'
         && !('valueEstimatedAt' in request.resource.data)
         && validPhotos(request.resource.data)
+        && validListingText(request.resource.data)
         && (
           // no value given: the backend will suggest one
           (!('valueMin' in request.resource.data)
@@ -66,6 +76,7 @@ service cloud.firestore {
         && request.resource.data.get('valueEstimatedAt', null)
              == resource.data.get('valueEstimatedAt', null)
         && validPhotos(request.resource.data)
+        && validListingText(request.resource.data)
         && (
           valueUnchanged(request.resource.data, resource.data)
           || (validRange(request.resource.data)
@@ -102,7 +113,17 @@ service cloud.firestore {
         && (!('submittedAt' in request.resource.data)
             || request.resource.data.submittedAt == request.time);
 
-      allow update, delete: if false;
+      // The owner may withdraw a want (status -> 'cancelled', nothing else).
+      // The matcher only reads 'pending' / 'processed', so it drops out.
+      allow update: if isQiuUser()
+        && resource.data.userId == request.auth.uid
+        && resource.data.status in ['pending', 'processed',
+                                    'needs_clarification', 'failed']
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status'])
+        && request.resource.data.status == 'cancelled';
+
+      allow delete: if false;
     }
 
     // =========================
@@ -221,13 +242,24 @@ service cloud.firestore {
           && (request.resource.data.get('type', 'text') != 'location'
               || (request.resource.data.lat is number && request.resource.data.lng is number));
 
-        allow update, delete: if false;
+        // Soft delete: the sender may hide their own message. The text/photo
+        // stays in the database (audit trail for moderation) until the
+        // retention purge; the app shows "message removed".
+        allow update: if isQiuUser()
+          && request.auth.uid in get(/databases/$(database)/documents/matches/$(matchId)).data.cycle
+          && resource.data.senderId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['removed'])
+          && request.resource.data.removed == true;
+
+        allow delete: if false;
       }
     }
 
     // =========================
     // REVIEWS (ratings + testimonials after a completed trade)
-    // Doc id = {matchId}_{reviewerUid}  -> one review per match per person
+    // Doc id = {matchId}_{reviewerUid}_{revieweeUid}  -> one review per
+    // reviewer per neighbour (the person before and after them in the cycle)
     // =========================
     match /reviews/{reviewId} {
 
@@ -237,6 +269,7 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(
              ['matchId', 'reviewerId', 'revieweeId', 'rating', 'comment', 'createdAt'])
         && reviewId == request.resource.data.matchId + '_' + request.auth.uid
+          + '_' + request.resource.data.revieweeId
         && request.resource.data.reviewerId == request.auth.uid
         && request.resource.data.revieweeId != request.auth.uid
         && request.resource.data.rating is int
@@ -248,7 +281,13 @@ service cloud.firestore {
         // Both people must belong to a COMPLETED match.
         && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.status == 'completed'
         && request.auth.uid in get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.cycle
-        && request.resource.data.revieweeId in get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.cycle;
+        && request.resource.data.revieweeId in get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.cycle
+        // Only people you actually swapped with. 'reviewPairs' is written by
+        // the backend; matches made before it existed fall back to the cycle.
+        && (get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data
+              .get('reviewPairs', null) == null
+            || (request.auth.uid + '>' + request.resource.data.revieweeId)
+                 in get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.reviewPairs);
 
       // Reviews are permanent.
       allow update, delete: if false;
@@ -276,6 +315,19 @@ service cloud.firestore {
     // =========================
     // USERS
     // =========================
+    function validProfile(d) {
+      return d.get('displayName', '') is string
+        && d.get('displayName', '').size() <= 100
+        && d.get('photoUrl', '') is string
+        && d.get('photoUrl', '').size() <= 500
+        // Google profile photos only: stops people planting tracking URLs
+        // that other students' phones would load.
+        && (d.get('photoUrl', '') == ''
+            || d.get('photoUrl', '').matches('https://lh[0-9][.]googleusercontent[.]com/.*'))
+        && d.get('consentVersion', 0) is int
+        && (!('lastSeen' in d) || d.lastSeen is timestamp);
+    }
+
     match /users/{userId} {
 
       // Profiles are looked up one at a time (names/photos in cycles, chats
@@ -289,7 +341,8 @@ service cloud.firestore {
         && userId == request.auth.uid
         && request.resource.data.keys().hasOnly(
              ['displayName', 'photoUrl', 'lastSeen',
-              'consentVersion', 'consentAcceptedAt']);
+              'consentVersion', 'consentAcceptedAt'])
+        && validProfile(request.resource.data);
 
       allow delete: if isQiuUser()
         && userId == request.auth.uid;

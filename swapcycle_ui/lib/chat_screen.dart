@@ -91,6 +91,34 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  /// Soft delete: hides the message for both people (the rules only allow
+  /// the sender to set `removed`; old chats are purged by the backend).
+  Future<void> _confirmRemove(DocumentReference<Map<String, dynamic>> ref) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove this message?'),
+        content: const Text('It will be hidden for both of you.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await ref.update({'removed': true});
+    } catch (e) {
+      _snack('Could not remove: $e');
+    }
+  }
+
   Future<void> _post(Map<String, dynamic> payload) {
     return _messages.add({
       'senderId': _user.uid,
@@ -270,10 +298,16 @@ class _ChatScreenState extends State<ChatScreen> {
                   itemCount: docs.length,
                   itemBuilder: (context, i) {
                     final m = docs[i].data();
-                    return _MessageBubble(
-                      key: ValueKey(docs[i].id),
-                      m: m,
-                      mine: m['senderId'] == _user.uid,
+                    final mine = m['senderId'] == _user.uid;
+                    return GestureDetector(
+                      onLongPress: (mine && m['removed'] != true)
+                          ? () => _confirmRemove(docs[i].reference)
+                          : null,
+                      child: _MessageBubble(
+                        key: ValueKey(docs[i].id),
+                        m: m,
+                        mine: mine,
+                      ),
                     );
                   },
                 );
@@ -335,6 +369,12 @@ class _MessageBubble extends StatelessWidget {
   }
 
   Widget _body(String type) {
+    if (m['removed'] == true) {
+      return const Text(
+        'Message removed',
+        style: TextStyle(fontStyle: FontStyle.italic, color: Colors.grey),
+      );
+    }
     switch (type) {
       case 'image':
         return _Base64Image(data: m['imageBase64'] as String? ?? '');

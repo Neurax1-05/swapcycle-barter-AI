@@ -122,6 +122,15 @@ def outcome_events(match, cfg=DEFAULT_RELIABILITY):
             return [(decliner, "flake", cfg.flake)]
         return [(decliner, "early_decline", cfg.early_decline)]
 
+    if status == "expired" and match.get("expiredFrom") == "confirmed":
+        # Everyone confirmed; blame only those who never marked receipt.
+        receipts = match.get("receipts") or {}
+        return [
+            (u, "ghost", cfg.ghost)
+            for u in cycle
+            if receipts.get(u) is not True
+        ]
+
     if status == "expired":
         return [
             (u, "ghost", cfg.ghost)

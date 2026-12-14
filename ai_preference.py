@@ -146,11 +146,12 @@ def ground_keywords(result, raw_text):
     grounded when every one of its words occurs in the user's own text.
     Returns the list of dropped keywords (for logging).
     """
-    text = " ".join(_words(raw_text))
+    user_words = set(_words(raw_text))
     kept, dropped = [], []
     for kw in result.get("keywords", []):
         words = _words(kw)
-        if words and all(w in text for w in words) and kw not in kept:
+        if words and all(w in user_words or w.rstrip('s') in user_words
+                         or w + 's' in user_words for w in words) and kw not in kept:
             kept.append(kw)
         else:
             dropped.append(kw)

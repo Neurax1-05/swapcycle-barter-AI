@@ -111,6 +111,8 @@ BROAD_CATEGORIES = {
 
 # A pending match nobody finishes confirming is released after this long.
 MATCH_TTL_HOURS = float(os.getenv("MATCH_TTL_HOURS", "72"))
+# A confirmed trade nobody finishes (no receipts) is released after this long.
+CONFIRMED_TTL_DAYS = float(os.getenv("CONFIRMED_TTL_DAYS", "14"))
 
 
 def _tokens(text):
@@ -709,6 +711,22 @@ def normalize_pending(
     processed = []
     deadline = time.monotonic() + NORMALIZE_BUDGET_SECONDS
 
+    # Cost guard: only each user's newest pending request is sent to the LLM;
+    # older pending ones are superseded without a call.
+    newest = {}
+    for p in pending:
+        uid = p.get("userId") or p.get("id")
+        if uid not in newest or timestamp_value(p.get("submittedAt")) >= timestamp_value(newest[uid].get("submittedAt")):
+            newest[uid] = p
+    keep_ids = {p.get("id") for p in newest.values()}
+    for p in pending:
+        if p.get("id") not in keep_ids:
+            try:
+                db.collection("preferences").document(p["id"]).update({"status": "superseded"})
+            except Exception as exc:
+                print(f"    Could not supersede {p.get('id')}: {exc}")
+    pending = [p for p in pending if p.get("id") in keep_ids]
+
     def work(preference):
         if time.monotonic() > deadline:
             return preference, None, "skipped: time budget used"
@@ -749,6 +767,16 @@ def normalize_pending(
                         "clarification": error.message,
                     }
                 )
+                # The user replaced their want, so the old one must not match.
+                for old in (
+                    db.collection("preferences")
+                    .where("userId", "==", preference.get("userId"))
+                    .where("status", "==", "processed")
+                    .stream()
+                ):
+                    db.collection("preferences").document(old.id).update(
+                        {"status": "superseded"}
+                    )
             except Exception as exc:
                 print(f"    Could not record clarification for {doc_id}: {exc}")
             print(f"    {doc_id}: needs clarification ({error.message})")
@@ -1451,6 +1479,18 @@ def fetch_display_names(db, uids):
 # MATCH ID
 # ============================================================
 
+def review_pairs(cycle):
+    """Ordered 'reviewer>reviewee' strings for every neighbouring pair."""
+    n = len(cycle)
+    pairs = []
+    for i in range(n):
+        a, b = cycle[i], cycle[(i + 1) % n]
+        for pair in (f"{a}>{b}", f"{b}>{a}"):
+            if pair not in pairs:
+                pairs.append(pair)
+    return pairs
+
+
 def make_match_id(
     cycle,
     listing_ids,
@@ -1519,7 +1559,25 @@ def _claim_txn(transaction, db, match_ref, match_data, cycle):
         ) in OPEN_MATCH_STATUSES:
             return "locked"
 
+    # Listings must still be active, and are flipped to 'in_trade' in the SAME
+    # transaction, so an owner cannot edit or delete a matched item in the gap
+    # before the next housekeeping pass.
+    listing_refs = [
+        db.collection("listings").document(str(i))
+        for i in (match_data.get("listingIds") or [])
+        if i
+    ]
+    listing_snaps = [ref.get(transaction=transaction) for ref in listing_refs]
+    for snap in listing_snaps:
+        if (
+            not snap.exists
+            or (snap.to_dict() or {}).get("status", "active") != "active"
+        ):
+            return "stale"
+
     transaction.set(match_ref, match_data)
+    for ref in listing_refs:
+        transaction.update(ref, {"status": "in_trade"})
     for ref in lock_refs:
         transaction.set(
             ref,
@@ -1529,7 +1587,8 @@ def _claim_txn(transaction, db, match_ref, match_data, cycle):
 
 
 def claim_and_write_match(db, match_ref, match_data, cycle):
-    """Returns "saved", "exists" or "locked"."""
+    """Returns "saved", "exists", "locked" or "stale" (a listing in the
+    cycle was deleted or is no longer active)."""
     transaction = db.transaction()
     return firestore.transactional(_claim_txn)(
         transaction, db, match_ref, match_data, cycle
@@ -1786,6 +1845,13 @@ def save_matches(
 
             "status": "pending",
 
+            # Who may review whom: each member and their two neighbours in
+            # the cycle (read by firestore.rules; clients cannot edit it).
+            "reviewPairs": review_pairs(cycle),
+
+            # Chat messages are purged some days after the trade closes.
+            "chatPurged": False,
+
             # Backend-only (rules stop clients from touching it): lets
             # reliability.process_match_outcomes score this match once.
             "penaltiesApplied": False,
@@ -1894,6 +1960,15 @@ def save_matches(
             print(
                 f"    Match already exists: "
                 f"{match_id}"
+            )
+
+            continue
+
+        if outcome == "stale":
+
+            print(
+                f"    Skipped {match_id}: a listing in the cycle is no "
+                f"longer active."
             )
 
             continue
@@ -2226,8 +2301,26 @@ def expire_stale_matches(db, now=None):
             )
             expired += 1
 
+    # Confirmed trades that never complete would lock everyone forever.
+    confirmed_ttl = timedelta(days=CONFIRMED_TTL_DAYS)
+    for doc in (
+        db.collection("matches").where("status", "==", "confirmed").stream()
+    ):
+        data = doc.to_dict() or {}
+        created = _as_datetime(data.get("createdAt"))
+        if created is None or created + confirmed_ttl > now:
+            continue
+        db.collection("matches").document(doc.id).update(
+            {
+                "status": "expired",
+                "expiredFrom": "confirmed",
+                "expiredAt": firestore.SERVER_TIMESTAMP,
+            }
+        )
+        expired += 1
+
     if expired:
-        print(f"    {expired} stale pending match(es) expired.")
+        print(f"    {expired} stale match(es) expired.")
 
     return expired
 
@@ -2292,6 +2385,47 @@ def sync_listing_statuses(db):
     return changed
 
 
+CHAT_RETENTION_DAYS = float(os.getenv("CHAT_RETENTION_DAYS", "30"))
+PURGE_MATCHES_PER_RUN = 20
+
+
+def purge_old_chats(db, now=None):
+    """Delete chat messages of closed matches older than CHAT_RETENTION_DAYS
+    (counted from match creation; every match is closed well before that).
+    Limits stored personal data and the base64 photos. Reviews and the match
+    itself are kept. Returns the number of messages deleted."""
+
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=CHAT_RETENTION_DAYS)
+    deleted = 0
+
+    docs = (
+        db.collection("matches")
+        .where("chatPurged", "==", False)
+        .where("createdAt", "<", cutoff)
+        .limit(PURGE_MATCHES_PER_RUN)
+        .stream()
+    )
+
+    for doc in docs:
+        data = doc.to_dict() or {}
+        if data.get("status") not in ("completed", "declined", "expired"):
+            continue
+        match_ref = db.collection("matches").document(doc.id)
+        for chat_ref in match_ref.collection("chats").list_documents():
+            for msg in chat_ref.collection("messages").stream():
+                msg.reference.delete()
+                deleted += 1
+        match_ref.update(
+            {"chatPurged": True, "chatPurgedAt": firestore.SERVER_TIMESTAMP}
+        )
+
+    if deleted:
+        print(f"    {deleted} old chat message(s) purged.")
+
+    return deleted
+
+
 def housekeeping(db):
     """Run before every matching pass. Never blocks matching."""
 
@@ -2301,6 +2435,7 @@ def housekeeping(db):
         expire_stale_matches,
         process_match_outcomes,
         sync_listing_statuses,
+        purge_old_chats,
     ):
         try:
             step(db)
