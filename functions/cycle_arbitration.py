@@ -37,6 +37,8 @@ from collections import defaultdict
 
 import networkx as nx
 
+from prompt_safety import protect_context, safe_display_name
+
 DEFAULT_TOP_K = 4
 DEFAULT_MIN_WEIGHT_RATIO = 0.6
 
@@ -457,6 +459,48 @@ def select_cycles(
 # Adapters between Firestore data and the evaluator
 # ------------------------------------------------------------------
 
+def explain_cycles(G, cycles, context, explainer, log=print):
+    """Ask the AI to EXPLAIN cycles the optimiser already chose (fix 3).
+
+    The model sees exactly one candidate per call and cannot change the
+    selection: it only writes the reason shown to the participants. Cycles
+    where no member gave urgency/notes are skipped, and any failure just
+    leaves that cycle without an explanation.
+
+    explainer: callable(records, context) -> evaluator-style dict (see
+               make_ai_arbiter). Returns {frozenset(cycle): decision}, the
+               same shape select_cycles uses for its `decisions`.
+    """
+    decisions = {}
+    for cycle in cycles:
+        if not any(u in context for u in cycle):
+            continue
+        record = {
+            "cycle": list(cycle),
+            "total_utility": round(cycle_weight(G, cycle), 2),
+            "egalitarian_score": round(egalitarian_score(G, cycle), 2),
+        }
+        try:
+            result = explainer([record], context)
+            decisions[frozenset(cycle)] = {
+                "reason": result.get("reason", ""),
+                "qualitative_factors_considered": list(
+                    result.get("qualitative_factors_considered", [])
+                ),
+                "limitations": list(result.get("limitations", [])),
+                "suggested_adjustment": result.get("suggested_adjustment"),
+                "confidence": result.get("confidence"),
+                "alternatives_considered": 0,
+                "competing_users": [],
+            }
+        except Exception as exc:  # explanation is optional
+            log(
+                f"    WARNING: AI explanation failed for "
+                f"{' -> '.join(cycle)} ({exc}); saving without one."
+            )
+    return decisions
+
+
 def build_labels(uids, display_names):
     """
     Unique, human-readable labels for the AI (Firestore uids are useless in a
@@ -492,6 +536,67 @@ def build_labels(uids, display_names):
     for u in duplicates(labels):
         labels[u] = f"{clean(u)} ({u[:4]})"
     return labels
+
+
+_MEMBER_LABEL = re.compile(r"\bMember ([A-Z])\b")
+
+
+def make_anonymous_arbiter(evaluate_fn, display_names=None, known_items=None):
+    """Like make_ai_arbiter, but built for untrusted text (fix 7).
+
+      * The model never sees a name or uid: members are "Member A", "Member B"
+        ... assigned fresh for every call.
+      * Every free-text field goes through prompt_safety.protect_context.
+      * The wanted-item text ("wants") is NOT sent at all; the explanation
+        does not need it, and it is user-typed.
+      * After the model answers, "Member A" in its text is replaced by that
+        member's display name, so participants still read real names.
+    """
+    display_names = display_names or {}
+
+    def arbiter(records, context):
+        members = []
+        for r in records:
+            for u in r["cycle"]:
+                if u not in members:
+                    members.append(u)
+        labels = {u: f"Member {chr(65 + i)}" for i, u in enumerate(members)}
+        back = {lab: safe_display_name(display_names.get(u, "")) for u, lab in labels.items()}
+
+        candidates = [
+            {
+                "cycle": [labels[u] for u in r["cycle"]],
+                "total_utility": r["total_utility"],
+                "egalitarian_score": r["egalitarian_score"],
+            }
+            for r in records
+        ]
+        qualitative = {
+            labels[u]: protect_context(context.get(u, {})) for u in members
+        }
+        preferences = {labels[u]: {} for u in members}
+
+        result = evaluate_fn(
+            preferences,
+            candidates,
+            qualitative_context=qualitative,
+            known_items=set(known_items or []),
+        )
+
+        def restore(text):
+            return _MEMBER_LABEL.sub(
+                lambda m: back.get(m.group(0), m.group(0)), str(text)
+            )
+
+        result = dict(result)
+        for key in ("reason", "suggested_adjustment"):
+            if result.get(key):
+                result[key] = restore(result[key])
+        for key in ("qualitative_factors_considered", "limitations"):
+            result[key] = [restore(x) for x in result.get(key, [])]
+        return result
+
+    return arbiter
 
 
 def build_context(preferences):

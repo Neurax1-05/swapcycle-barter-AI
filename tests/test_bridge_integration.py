@@ -25,8 +25,17 @@ class FakeDoc:
     def get(self):
         return self
 
-    def set(self, data):
-        self.store[self.key] = data
+    def set(self, data, merge=False):
+        if merge and isinstance(self.store.get(self.key), dict):
+            self.store[self.key] = {**self.store[self.key], **data}
+        else:
+            self.store[self.key] = data
+
+    def to_dict(self):
+        return dict(self.store.get(self.key) or {})
+
+    def update(self, data):
+        self.store[self.key] = {**(self.store.get(self.key) or {}), **data}
 
 
 class FakeCollection:
@@ -37,9 +46,25 @@ class FakeCollection:
         return FakeDoc(self.store, key)
 
 
+class FakeBatch:
+    def __init__(self):
+        self.ops = []
+
+    def update(self, ref, data):
+        self.ops.append((ref, data))
+
+    def commit(self):
+        for ref, data in self.ops:
+            ref.update(data)
+        self.ops = []
+
+
 class FakeDB:
     def __init__(self):
         self.collections = {}
+
+    def batch(self):
+        return FakeBatch()
 
     def collection(self, name):
         return FakeCollection(self.collections.setdefault(name, {}))

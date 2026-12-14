@@ -13,6 +13,28 @@ service cloud.firestore {
     // =========================
     // LISTINGS
     // =========================
+
+    // Value range (RM) used for the fairness number. The backend suggests it
+    // (valueSource 'ai'); the owner may override it, which always wins
+    // (valueSource 'user'). A client can only ever write source 'user', and
+    // cannot touch valueEstimatedAt.
+    function validRange(d) {
+      return d.valueMin is number && d.valueMax is number
+        && d.valueMin >= 0 && d.valueMax >= d.valueMin
+        && d.valueMax <= 100000;
+    }
+
+    function validPhotos(d) {
+      return !('photoUrls' in d)
+        || (d.photoUrls is list && d.photoUrls.size() <= 3);
+    }
+
+    function valueUnchanged(newD, oldD) {
+      return newD.get('valueMin', null) == oldD.get('valueMin', null)
+        && newD.get('valueMax', null) == oldD.get('valueMax', null)
+        && newD.get('valueSource', null) == oldD.get('valueSource', null);
+    }
+
     match /listings/{listingId} {
 
       allow read: if isQiuUser();
@@ -21,7 +43,18 @@ service cloud.firestore {
       // the backend (admin SDK), never by a client.
       allow create: if isQiuUser()
         && request.resource.data.ownerId == request.auth.uid
-        && request.resource.data.status == 'active';
+        && request.resource.data.status == 'active'
+        && !('valueEstimatedAt' in request.resource.data)
+        && validPhotos(request.resource.data)
+        && (
+          // no value given: the backend will suggest one
+          (!('valueMin' in request.resource.data)
+            && !('valueMax' in request.resource.data)
+            && !('valueSource' in request.resource.data))
+          // or the owner states their own
+          || (validRange(request.resource.data)
+            && request.resource.data.get('valueSource', '') == 'user')
+        );
 
       // Owners can edit or remove a listing only while it is 'active', so an
       // item cannot be changed or pulled out from under a trade in progress.
@@ -29,7 +62,15 @@ service cloud.firestore {
         && resource.data.ownerId == request.auth.uid
         && request.resource.data.ownerId == request.auth.uid
         && resource.data.get('status', 'active') == 'active'
-        && request.resource.data.get('status', 'active') == 'active';
+        && request.resource.data.get('status', 'active') == 'active'
+        && request.resource.data.get('valueEstimatedAt', null)
+             == resource.data.get('valueEstimatedAt', null)
+        && validPhotos(request.resource.data)
+        && (
+          valueUnchanged(request.resource.data, resource.data)
+          || (validRange(request.resource.data)
+            && request.resource.data.get('valueSource', '') == 'user')
+        );
 
       allow delete: if isQiuUser()
         && resource.data.ownerId == request.auth.uid
@@ -102,14 +143,29 @@ service cloud.firestore {
               .diff(resource.data.get('receipts', {}))
               .affectedKeys().size() == 0
             || resource.data.get('status', 'pending') == 'confirmed')
-        && request.resource.data.get('status', 'pending')
-             in ['pending', 'confirmed', 'declined', 'completed']
+        // Only forward transitions: pending -> confirmed|declined and
+        // confirmed -> completed|declined. A match can never go back to
+        // 'pending', and a client cannot skip a step.
+        && (request.resource.data.get('status', 'pending')
+              == resource.data.get('status', 'pending')
+            || (resource.data.get('status', 'pending') == 'pending'
+                && request.resource.data.get('status', 'pending')
+                     in ['confirmed', 'declined'])
+            || (resource.data.get('status', 'pending') == 'confirmed'
+                && request.resource.data.get('status', 'pending')
+                     in ['completed', 'declined']))
+        // A confirmation / receipt can only ever be the boolean true.
+        && request.resource.data.get('confirmations', {}).values().hasOnly([true])
+        && request.resource.data.get('receipts', {}).values().hasOnly([true])
         // declinedBy is optional, but if present it must be the decliner
         // themselves and only together with status 'declined'. The backend
         // uses it so the decliner is not offered the same swap again.
         && (request.resource.data.get('declinedBy', null) == null
             || (request.resource.data.declinedBy == request.auth.uid
                 && request.resource.data.get('status', 'pending') == 'declined'))
+        // A decline must name its decliner (reliability scoring needs it).
+        && (request.resource.data.get('status', 'pending') != 'declined'
+            || request.resource.data.get('declinedBy', null) == request.auth.uid)
         && (request.resource.data.get('status', 'pending') != 'confirmed'
             || request.resource.data.get('confirmations', {}).keys()
                  .hasAll(request.resource.data.cycle))
@@ -134,9 +190,33 @@ service cloud.firestore {
         allow create: if isQiuUser()
           && request.auth.uid in get(/databases/$(database)/documents/matches/$(matchId)).data.cycle
           && request.auth.uid in chatId.split('_')
+          // Chat id = exactly two UIDs, both in this match's cycle.
+          && chatId.split('_').size() == 2
+          && chatId.split('_')[0]
+               in get(/databases/$(database)/documents/matches/$(matchId)).data.cycle
+          && chatId.split('_')[1]
+               in get(/databases/$(database)/documents/matches/$(matchId)).data.cycle
+          // Chat is only open while the trade is open.
+          && get(/databases/$(database)/documents/matches/$(matchId)).data
+               .get('status', 'pending') in ['pending', 'confirmed']
           && request.resource.data.senderId == request.auth.uid
-          // Only known message types.
+          // Only the fields the app sends, server timestamp, bounded size.
+          && request.resource.data.keys().hasOnly(
+               ['senderId', 'senderName', 'createdAt', 'type', 'text',
+                'imageBase64', 'lat', 'lng'])
+          && request.resource.data.createdAt == request.time
+          && (!('senderName' in request.resource.data)
+              || (request.resource.data.senderName is string
+                  && request.resource.data.senderName.size() <= 100))
+          // Only known message types, each with its own required payload.
           && request.resource.data.get('type', 'text') in ['text', 'image', 'location']
+          && (request.resource.data.get('type', 'text') != 'text'
+              || (request.resource.data.text is string
+                  && request.resource.data.text.size() > 0
+                  && request.resource.data.text.size() <= 2000))
+          && (request.resource.data.get('type', 'text') != 'image'
+              || (request.resource.data.imageBase64 is string
+                  && request.resource.data.imageBase64.size() <= 850000))
           // Locations must carry numeric coordinates.
           && (request.resource.data.get('type', 'text') != 'location'
               || (request.resource.data.lat is number && request.resource.data.lng is number));
@@ -181,6 +261,15 @@ service cloud.firestore {
     // score would let people game the matcher.
     // =========================
     match /reliability/{userId} {
+      allow read, write: if false;
+    }
+
+    // =========================
+    // GRAPH CACHE (incremental matching)
+    // Backend only. A client that could write it could plant edges that the
+    // next matching run would trust.
+    // =========================
+    match /graphCache/{docId} {
       allow read, write: if false;
     }
 

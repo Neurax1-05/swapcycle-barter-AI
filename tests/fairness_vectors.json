@@ -1,0 +1,238 @@
+{
+ "balancedAt": 0.7,
+ "cases": [
+  {
+   "name": "equal values",
+   "exchanges": [
+    {
+     "fromUser": "a",
+     "toUser": "b",
+     "listingId": "lb"
+    },
+    {
+     "fromUser": "b",
+     "toUser": "c",
+     "listingId": "lc"
+    },
+    {
+     "fromUser": "c",
+     "toUser": "a",
+     "listingId": "la"
+    }
+   ],
+   "listings": {
+    "la": {
+     "valueMin": 90,
+     "valueMax": 110
+    },
+    "lb": {
+     "valueMin": 100,
+     "valueMax": 100
+    },
+    "lc": {
+     "valueMin": 80,
+     "valueMax": 120
+    }
+   },
+   "ratios": {
+    "a": 1.0,
+    "b": 1.0,
+    "c": 1.0
+   },
+   "fairness": 1.0,
+   "balanced": true
+  },
+  {
+   "name": "one user gives far more than they get",
+   "exchanges": [
+    {
+     "fromUser": "a",
+     "toUser": "b",
+     "listingId": "lb"
+    },
+    {
+     "fromUser": "b",
+     "toUser": "c",
+     "listingId": "lc"
+    },
+    {
+     "fromUser": "c",
+     "toUser": "a",
+     "listingId": "la"
+    }
+   ],
+   "listings": {
+    "la": {
+     "valueMin": 900,
+     "valueMax": 1100
+    },
+    "lb": {
+     "valueMin": 100,
+     "valueMax": 100
+    },
+    "lc": {
+     "valueMin": 100,
+     "valueMax": 100
+    }
+   },
+   "ratios": {
+    "a": 0.1,
+    "b": 1.0,
+    "c": 10.0
+   },
+   "fairness": 0.1,
+   "balanced": false
+  },
+  {
+   "name": "two-way swap, slightly uneven",
+   "exchanges": [
+    {
+     "fromUser": "a",
+     "toUser": "b",
+     "listingId": "lb"
+    },
+    {
+     "fromUser": "b",
+     "toUser": "a",
+     "listingId": "la"
+    }
+   ],
+   "listings": {
+    "la": {
+     "valueMin": 100,
+     "valueMax": 100
+    },
+    "lb": {
+     "valueMin": 75,
+     "valueMax": 75
+    }
+   },
+   "ratios": {
+    "a": 0.75,
+    "b": 1.3333333333333333
+   },
+   "fairness": 0.75,
+   "balanced": true
+  },
+  {
+   "name": "just under the balanced line",
+   "exchanges": [
+    {
+     "fromUser": "a",
+     "toUser": "b",
+     "listingId": "lb"
+    },
+    {
+     "fromUser": "b",
+     "toUser": "a",
+     "listingId": "la"
+    }
+   ],
+   "listings": {
+    "la": {
+     "valueMin": 100,
+     "valueMax": 100
+    },
+    "lb": {
+     "valueMin": 69,
+     "valueMax": 69
+    }
+   },
+   "ratios": {
+    "a": 0.69,
+    "b": 1.4492753623188406
+   },
+   "fairness": 0.69,
+   "balanced": false
+  },
+  {
+   "name": "a missing value makes it unknown",
+   "exchanges": [
+    {
+     "fromUser": "a",
+     "toUser": "b",
+     "listingId": "lb"
+    },
+    {
+     "fromUser": "b",
+     "toUser": "a",
+     "listingId": "la"
+    }
+   ],
+   "listings": {
+    "la": {
+     "valueMin": 100,
+     "valueMax": 100
+    },
+    "lb": {}
+   },
+   "ratios": null,
+   "fairness": null,
+   "balanced": false
+  },
+  {
+   "name": "bad range is unknown",
+   "exchanges": [
+    {
+     "fromUser": "a",
+     "toUser": "b",
+     "listingId": "lb"
+    },
+    {
+     "fromUser": "b",
+     "toUser": "a",
+     "listingId": "la"
+    }
+   ],
+   "listings": {
+    "la": {
+     "valueMin": 100,
+     "valueMax": 50
+    },
+    "lb": {
+     "valueMin": 10,
+     "valueMax": 20
+    }
+   },
+   "ratios": null,
+   "fairness": null,
+   "balanced": false
+  },
+  {
+   "name": "zero-value given item is unknown",
+   "exchanges": [
+    {
+     "fromUser": "a",
+     "toUser": "b",
+     "listingId": "lb"
+    },
+    {
+     "fromUser": "b",
+     "toUser": "a",
+     "listingId": "la"
+    }
+   ],
+   "listings": {
+    "la": {
+     "valueMin": 0,
+     "valueMax": 0
+    },
+    "lb": {
+     "valueMin": 10,
+     "valueMax": 20
+    }
+   },
+   "ratios": null,
+   "fairness": null,
+   "balanced": false
+  },
+  {
+   "name": "no exchanges",
+   "exchanges": [],
+   "listings": {},
+   "ratios": null,
+   "fairness": null,
+   "balanced": false
+  }
+ ]
+}

@@ -23,6 +23,7 @@ from bgcc_prototype import (
 
 from matching_config import (
     DEFAULT_RELIABILITY,
+    DEFAULT_URGENCY,
     DEFAULT_WEIGHTS,
     engine_from_env,
     weights_from_env,
@@ -33,12 +34,30 @@ from reliability import (
     node_probabilities,
     process_match_outcomes,
 )
+from incremental_graph import (
+    Hooks,
+    code_fingerprint,
+    config_signature,
+    graphs_equal,
+    incremental_edges,
+    load_cache,
+    save_cache,
+)
+from listing_value import fill_missing_values
+from urgency import (
+    apply_urgency,
+    effective_levels,
+    recent_high_users,
+    record_high_use,
+    urgency_levels,
+)
 from cycle_arbitration import (
     cycle_value,
+    explain_cycles,
     edge_tiebreak,
     build_context,
     build_labels,
-    make_ai_arbiter,
+    make_anonymous_arbiter,
     select_cycles,
 )
 
@@ -481,6 +500,11 @@ def fetch_active_listings(db):
                 "status",
                 "active",
             ),
+            # 'ai' | 'user' | '' (no value range yet; see listing_value.py)
+            "valueSource": data.get(
+                "valueSource",
+                "",
+            ),
         }
 
         listings.append(
@@ -608,6 +632,43 @@ def fetch_preferences(db):
         pending,
         processed,
     )
+
+
+# ============================================================
+# SUPERSEDE OLD PREFERENCES
+# ============================================================
+
+def supersede_old_preferences(db, processed, batch_size=400):
+    """Mark every processed preference that a newer processed one of the same
+    user replaces as status 'superseded'.
+
+    Only the latest preference per user is ever matched, but the query for
+    'processed' ones used to read every preference ever submitted, so each run
+    got slower with history. Superseded ones drop out of that query. Nothing
+    is deleted and the preference text stays readable. Returns how many were
+    marked."""
+    keep = {
+        p["id"]: p for p in select_latest_preferences(processed) if p.get("id")
+    }
+    keep_ids = set(keep)
+    old = [
+        p for p in processed
+        if p.get("userId") and p.get("id") and p["id"] not in keep_ids
+    ]
+    done = 0
+    for i in range(0, len(old), batch_size):
+        batch = db.batch()
+        chunk = old[i:i + batch_size]
+        for p in chunk:
+            batch.update(
+                db.collection("preferences").document(p["id"]),
+                {"status": "superseded"},
+            )
+        batch.commit()
+        done += len(chunk)
+    if done:
+        print(f"    {done} older preference(s) marked superseded.")
+    return done
 
 
 # ============================================================
@@ -869,6 +930,150 @@ def _candidate_listing_ids(normalized, index, n_listings, w):
 # BUILD GRAPH
 # ============================================================
 
+def _buyer_edges(preference, listings, index, w, use_index, max_edges):
+    """Edges for ONE buyer as [(seller, weight, listing)], in the order they
+    are added to the graph; None when the preference has no usable
+    `normalized` data. Shared by the full build and the incremental build so
+    both produce exactly the same edges."""
+
+    normalized = preference.get("normalized", {})
+
+    if not isinstance(normalized, dict):
+        return None
+
+    buyer = preference.get("userId", "")
+
+    candidate_ids = (
+        _candidate_listing_ids(normalized, index, len(listings), w)
+        if use_index
+        else None
+    )
+
+    scan = (
+        listings
+        if candidate_ids is None
+        else [listings[i] for i in sorted(candidate_ids)]
+    )
+
+    best_by_seller = {}
+
+    for listing in scan:
+
+        seller = listing.get("ownerId", "")
+
+        # User cannot receive their own listing.
+        if not seller or seller == buyer:
+            continue
+
+        weight = compute_edge_weight(normalized, listing, w)
+
+        if weight < w.threshold:
+            continue
+
+        # One edge per seller: the best listing wins (first on a tie).
+        existing = best_by_seller.get(seller)
+
+        if existing is None or weight > existing[0]:
+            best_by_seller[seller] = (weight, listing)
+
+    edge_items = best_by_seller.items()
+
+    if max_edges:
+        # Same ordering as cycle_arbitration.prune_graph, applied early
+        # so the graph never holds more than K edges per buyer.
+        edge_items = sorted(
+            edge_items,
+            key=lambda kv: (-kv[1][0], edge_tiebreak(buyer, kv[0])),
+        )[:max_edges]
+
+    return [
+        (seller, weight, listing)
+        for seller, (weight, listing) in edge_items
+    ]
+
+
+def assemble_graph(listings, preferences, edges_by_buyer):
+    """Build the DiGraph from per-buyer edge lists. Node and edge insertion
+    order is the same whether the edges were just computed or came from the
+    incremental cache."""
+
+    graph = nx.DiGraph()
+
+    users = set()
+
+    for listing in listings:
+        owner = listing.get("ownerId", "")
+        if owner:
+            users.add(owner)
+
+    for preference in preferences:
+        user_id = preference.get("userId", "")
+        if user_id:
+            users.add(user_id)
+
+    for user_id in users:
+        graph.add_node(user_id)
+
+    for preference in preferences:
+
+        buyer = preference.get("userId", "")
+
+        if not buyer or buyer not in edges_by_buyer:
+            continue
+
+        edges = edges_by_buyer[buyer]
+
+        if not edges:
+            print(f"    {buyer} -> no suitable listing")
+            continue
+
+        for seller, weight, listing in edges:
+
+            graph.add_edge(
+                buyer,
+                seller,
+                weight=weight,
+                listingId=listing.get("id", ""),
+                item=listing.get("item", ""),
+                category=listing.get("category", ""),
+                brand=listing.get("brand", ""),
+            )
+
+            if len(preferences) <= 50:
+                print(
+                    f"    {buyer} -> {seller} | "
+                    f"{listing.get('item', '')} | "
+                    f"weight={weight}"
+                )
+
+    return graph
+
+
+def _print_graph_summary(graph, preferences):
+
+    print()
+
+    print(
+        f"    Graph has "
+        f"{graph.number_of_nodes()} nodes, "
+        f"{graph.number_of_edges()} edges."
+    )
+
+    print()
+
+    print("    Exchange edges:")
+
+    for buyer, seller, data in (
+        graph.edges(data=True) if len(preferences) <= 50 else []
+    ):
+        print(
+            f"      {buyer} -> {seller} | "
+            f"item={data.get('item', '')} | "
+            f"weight={data.get('weight', 0)} | "
+            f"listingId={data.get('listingId', '')}"
+        )
+
+
 def build_graph(
     listings,
     preferences,
@@ -884,242 +1089,164 @@ def build_graph(
     w = weights or DEFAULT_WEIGHTS
     index = _build_listing_index(listings) if use_index else None
 
-    graph = nx.DiGraph()
-
-    # ========================================================
-    # ADD USERS
-    # ========================================================
-
-    users = set()
-
-    for listing in listings:
-
-        owner = listing.get(
-            "ownerId",
-            "",
-        )
-
-        if owner:
-            users.add(
-                owner
-            )
+    edges_by_buyer = {}
 
     for preference in preferences:
 
-        user_id = preference.get(
-            "userId",
-            "",
-        )
-
-        if user_id:
-            users.add(
-                user_id
-            )
-
-    for user_id in users:
-
-        graph.add_node(
-            user_id
-        )
-
-    # ========================================================
-    # BUILD EDGES
-    # ========================================================
-
-    for preference in preferences:
-
-        buyer = preference.get(
-            "userId",
-            "",
-        )
+        buyer = preference.get("userId", "")
 
         if not buyer:
             continue
 
-        normalized = preference.get(
-            "normalized",
-            {},
+        edges = _buyer_edges(
+            preference, listings, index, w, use_index, max_edges_per_buyer
         )
 
-        if not isinstance(
-            normalized,
-            dict,
-        ):
-
+        if edges is None:
             print(
                 f"    WARNING: Preference for "
                 f"{buyer} has invalid normalized data."
             )
-
             continue
 
-        best_edges = []
+        edges_by_buyer[buyer] = edges
 
-        candidate_ids = (
-            _candidate_listing_ids(
-                normalized, index, len(listings), w
-            )
-            if use_index
-            else None
+    graph = assemble_graph(listings, preferences, edges_by_buyer)
+
+    _print_graph_summary(graph, preferences)
+
+    return graph
+
+
+# ============================================================
+# INCREMENTAL GRAPH (see incremental_graph.py)
+# ============================================================
+
+def _incremental_enabled():
+    return os.getenv("SWAP_INCREMENTAL", "on").strip().lower() not in (
+        "off", "0", "false", "no"
+    )
+
+
+def _graph_code_fingerprint():
+    return code_fingerprint(
+        compute_edge_weight,
+        meets_min_condition,
+        phrase_in_text,
+        _tokens,
+        _candidate_listing_ids,
+        _buyer_edges,
+        edge_tiebreak,
+    )
+
+
+def _incremental_hooks():
+    return Hooks(
+        buyer_edges=_buyer_edges,
+        edge_weight=compute_edge_weight,
+        build_index=_build_listing_index,
+        candidate_ids=_candidate_listing_ids,
+        tokens=_tokens,
+        listing_tokens=_listing_text_tokens,
+        tiebreak=edge_tiebreak,
+    )
+
+
+def build_graph_cached(
+    db,
+    listings,
+    preferences,
+    weights=None,
+    max_edges_per_buyer=None,
+    persist=True,
+    cache=None,
+    verify=None,
+):
+    """build_graph, but only buyers a change can affect are recomputed; the
+    rest come from the cache in Firestore (graphCache/*). The graph is
+    identical to build_graph's. Anything unusual (cache missing or unreadable,
+    duplicate users, listings without ids, scoring code not inspectable) falls
+    back to the full build; SWAP_INCREMENTAL=off forces it.
+
+    SWAP_VERIFY_INCREMENTAL=1 also runs the full build and uses it (and
+    rewrites the cache) if the two ever differ. `cache` can be passed in
+    (tests, benchmarks) instead of being read from Firestore."""
+
+    w = weights or DEFAULT_WEIGHTS
+    fingerprint = _graph_code_fingerprint()
+    users = [p.get("userId") for p in preferences]
+
+    usable = (
+        _incremental_enabled()
+        and fingerprint is not None
+        and all(l.get("id") for l in listings)
+        and len({l["id"] for l in listings}) == len(listings)
+        and all(users)
+        and len(set(users)) == len(users)
+    )
+
+    if not usable:
+        return build_graph(
+            listings, preferences, weights,
+            max_edges_per_buyer=max_edges_per_buyer,
         )
 
-        scan = (
-            listings
-            if candidate_ids is None
-            else [listings[i] for i in sorted(candidate_ids)]
+    print("[5] Building weighted exchange graph (incremental)...")
+
+    config = config_signature(w, max_edges_per_buyer, fingerprint)
+
+    if cache is None:
+        try:
+            cache = load_cache(db)
+        except Exception as exc:
+            print(f"    WARNING: graph cache unreadable ({exc}); full rebuild.")
+            cache = None
+
+    edges_by_buyer, new_cache, changed, stats = incremental_edges(
+        listings, preferences, cache, w, max_edges_per_buyer,
+        _incremental_hooks(), config,
+    )
+
+    graph = assemble_graph(listings, preferences, edges_by_buyer)
+
+    print(
+        f"    {stats['recomputed']} of {stats['buyers']} buyer(s) recomputed "
+        f"({stats['reused']} reused from cache; "
+        f"{stats['dirty_listings']} listing(s) changed"
+        + ("; full rebuild" if stats["full_rebuild"] else "")
+        + ")."
+    )
+
+    if verify is None:
+        verify = os.getenv("SWAP_VERIFY_INCREMENTAL", "").strip().lower() in (
+            "1", "on", "true", "yes"
         )
-
-        for listing in scan:
-
-            seller = listing.get(
-                "ownerId",
-                "",
-            )
-
-            # User cannot receive their own listing.
-            if (
-                not seller
-                or seller == buyer
-            ):
-                continue
-
-            weight = compute_edge_weight(
-                normalized,
-                listing,
-                weights,
-            )
-
-            if (
-                weight
-                >= (weights or DEFAULT_WEIGHTS).threshold
-            ):
-
-                best_edges.append(
-                    (
-                        weight,
-                        seller,
-                        listing,
-                    )
-                )
-
-        # ====================================================
-        # ONE EDGE PER SELLER
-        # ====================================================
-
-        best_by_seller = {}
-
-        for (
-            weight,
-            seller,
-            listing,
-        ) in best_edges:
-
-            existing = best_by_seller.get(
-                seller
-            )
-
-            if (
-                existing is None
-                or weight > existing[0]
-            ):
-
-                best_by_seller[
-                    seller
-                ] = (
-                    weight,
-                    listing,
-                )
-
-        # ====================================================
-        # NO MATCH
-        # ====================================================
-
-        if not best_by_seller:
-
+    if verify:
+        reference = build_graph(
+            listings, preferences, weights,
+            max_edges_per_buyer=max_edges_per_buyer,
+        )
+        if not graphs_equal(graph, reference):
             print(
-                f"    {buyer} -> no suitable listing"
+                "    WARNING: incremental graph differs from a full "
+                "rebuild; using the full build and resetting the cache."
+            )
+            graph = reference
+            changed = {"all": True, "buyers": set(), "listings": set()}
+            # recompute everything so the cache matches the full build
+            edges_by_buyer, new_cache, _, _ = incremental_edges(
+                listings, preferences, None, w, max_edges_per_buyer,
+                _incremental_hooks(), config,
             )
 
-            continue
+    if persist:
+        try:
+            writes = save_cache(db, new_cache, changed)
+            print(f"    Graph cache updated ({writes} document write(s)).")
+        except Exception as exc:
+            print(f"    WARNING: could not save graph cache: {exc}")
 
-        # ====================================================
-        # ADD EDGES
-        # ====================================================
-
-        edge_items = best_by_seller.items()
-
-        if max_edges_per_buyer:
-            # Same ordering as cycle_arbitration.prune_graph, applied early
-            # so the graph never holds more than K edges per buyer.
-            edge_items = sorted(
-                edge_items,
-                key=lambda kv: (-kv[1][0], edge_tiebreak(buyer, kv[0])),
-            )[:max_edges_per_buyer]
-
-        for seller, (
-            weight,
-            listing,
-        ) in edge_items:
-
-            graph.add_edge(
-                buyer,
-                seller,
-                weight=weight,
-                listingId=listing.get(
-                    "id",
-                    "",
-                ),
-                item=listing.get(
-                    "item",
-                    "",
-                ),
-                category=listing.get(
-                    "category",
-                    "",
-                ),
-                brand=listing.get(
-                    "brand",
-                    "",
-                ),
-            )
-
-            if len(preferences) <= 50:
-                print(
-                    f"    {buyer} -> {seller} | "
-                    f"{listing.get('item', '')} | "
-                    f"weight={weight}"
-                )
-
-    print()
-
-    print(
-        f"    Graph has "
-        f"{graph.number_of_nodes()} nodes, "
-        f"{graph.number_of_edges()} edges."
-    )
-
-    print()
-
-    print(
-        "    Exchange edges:"
-    )
-
-    for (
-        buyer,
-        seller,
-        data,
-    ) in (
-        graph.edges(data=True)
-        if len(preferences) <= 50
-        else []
-    ):
-
-        print(
-            f"      {buyer} -> {seller} | "
-            f"item={data.get('item', '')} | "
-            f"weight={data.get('weight', 0)} | "
-            f"listingId={data.get('listingId', '')}"
-        )
+    _print_graph_summary(graph, preferences)
 
     return graph
 
@@ -2170,6 +2297,12 @@ def _run_matching_once(
         db
     )
 
+    if not dry_run and not no_ai and AI_EVALUATOR_AVAILABLE:
+        try:
+            fill_missing_values(db, listings)
+        except Exception as exc:
+            print(f"    WARNING: listing value suggestions failed: {exc}")
+
     (
         locked_users,
         locked_listings,
@@ -2193,6 +2326,17 @@ def _run_matching_once(
     ) = fetch_preferences(
         db
     )
+
+    if not dry_run:
+        try:
+            superseded = supersede_old_preferences(db, processed)
+            if superseded:
+                keep = {
+                    p["id"] for p in select_latest_preferences(processed)
+                }
+                processed = [p for p in processed if p.get("id") in keep]
+        except Exception as exc:
+            print(f"    WARNING: could not supersede old preferences: {exc}")
 
     # ========================================================
     # NORMALIZE
@@ -2282,11 +2426,15 @@ def _run_matching_once(
     # BUILD GRAPH
     # ========================================================
 
-    graph = build_graph(
+    listings = sorted(listings, key=lambda l: str(l.get("id", "")))
+
+    graph = build_graph_cached(
+        db,
         listings,
         preferences,
         weights_from_env(),
         max_edges_per_buyer=engine_from_env().max_out_degree,
+        persist=not dry_run,
     )
 
     # ========================================================
@@ -2297,13 +2445,36 @@ def _run_matching_once(
         "[6] Running BGCC matching..."
     )
 
-    # BGCC picks the best cycle each round. When several candidate
-    # cycles compete for the same user and we know something about the
-    # users involved (urgency, notes), Gemini #2 chooses among BGCC's own
-    # valid candidates; the loser stays in the pool for a later cycle.
+    # Selection is always the exact optimiser. Self-reported urgency only
+    # nudges edge weights (bounded, rate limited); the AI never chooses, it
+    # only explains the cycles that were chosen (see explain_cycles below).
     context = build_context(preferences)
 
-    arbiter = None
+    boosted = {}
+    high_used = set()
+    levels = urgency_levels(preferences)
+    if levels:
+        limited = set()
+        try:
+            limited = recent_high_users(db, levels)
+        except Exception as exc:
+            print(
+                f"    WARNING: urgency rate-limit lookup failed ({exc}); "
+                "treating 'high' as medium for everyone this run."
+            )
+            limited = {u for u, lv in levels.items() if lv == "high"}
+        applied_levels = effective_levels(levels, limited)
+        boosted = apply_urgency(graph, applied_levels, DEFAULT_URGENCY)
+        high_used = {
+            u for u in boosted
+            if applied_levels.get(u) == "high"
+        }
+        print(
+            f"    Urgency nudged {len(boosted)} user(s) "
+            f"(max +{DEFAULT_URGENCY.max_boost:.0%} on their edges)."
+        )
+
+    explain_known_items = None
 
     if no_ai:
         print("    AI arbitration disabled (--no-ai).")
@@ -2318,13 +2489,6 @@ def _run_matching_once(
         )
 
     else:
-        node_ids = list(graph.nodes())
-
-        labels = build_labels(
-            node_ids,
-            fetch_display_names(db, node_ids),
-        )
-
         known_items = {
             str(value)
             for listing in listings
@@ -2332,11 +2496,7 @@ def _run_matching_once(
             if value
         }
 
-        arbiter = make_ai_arbiter(
-            labels,
-            evaluate_candidates,
-            known_items,
-        )
+        explain_known_items = known_items
 
     engine = engine_from_env()
     match_stats = {}
@@ -2374,7 +2534,7 @@ def _run_matching_once(
         graph,
         max_len=max_cycle_length,
         context=context,
-        arbiter=arbiter,
+        arbiter=None,
         max_out_degree=engine.max_out_degree,
         max_cycles=engine.max_cycles,
         solver=engine.solver,
@@ -2383,6 +2543,20 @@ def _run_matching_once(
         length_penalty=DEFAULT_RELIABILITY.length_penalty,
         cycle_ok=cycle_ok,
     )
+
+    if explain_known_items is not None and matched_cycles:
+        members = sorted({u for c in matched_cycles for u in c})
+        try:
+            names = fetch_display_names(db, members)
+        except Exception as exc:
+            print(f"    WARNING: display names unavailable ({exc}).")
+            names = {}
+        explainer = make_anonymous_arbiter(
+            evaluate_candidates, names, explain_known_items
+        )
+        ai_decisions = explain_cycles(
+            graph, matched_cycles, context, explainer
+        )
 
     # Cycles are enumerated once, inside select_cycles; reuse its count
     # instead of enumerating the whole graph a second time for logging.
@@ -2454,6 +2628,12 @@ def _run_matching_once(
             sync_listing_statuses(db)
         except Exception as exc:
             print(f"    WARNING: listing status sync failed: {exc}")
+
+        matched_users = {u for c in matched_cycles for u in c}
+        try:
+            record_high_use(db, sorted(high_used & matched_users))
+        except Exception as exc:
+            print(f"    WARNING: could not record high-urgency use: {exc}")
 
     # (The old stand-alone run_ai_cycle_evaluation step was replaced by
     # the arbitration inside select_cycles above.)

@@ -49,6 +49,11 @@ class Listing {
   final String brand;
   final String condition;
 
+  /// Value range in RM (see fairness.dart); null until suggested or set.
+  final double? valueMin;
+  final double? valueMax;
+  final String valueSource; // 'ai' | 'user' | ''
+
   const Listing({
     required this.id,
     required this.owner,
@@ -56,7 +61,15 @@ class Listing {
     required this.category,
     required this.brand,
     required this.condition,
+    this.valueMin,
+    this.valueMax,
+    this.valueSource = '',
   });
+
+  Map<String, dynamic> valueMap() => {
+        'valueMin': valueMin,
+        'valueMax': valueMax,
+      };
 
   factory Listing.fromFirestore(
     DocumentSnapshot<Map<String, dynamic>> doc,
@@ -70,6 +83,9 @@ class Listing {
       category: data['category'] as String? ?? '',
       brand: data['brand'] as String? ?? '',
       condition: data['condition'] as String? ?? '',
+      valueMin: (data['valueMin'] as num?)?.toDouble(),
+      valueMax: (data['valueMax'] as num?)?.toDouble(),
+      valueSource: data['valueSource'] as String? ?? '',
     );
   }
 }
@@ -459,6 +475,11 @@ class _AddListingScreenState
   String _category = 'guitar';
   String _condition = 'good';
 
+  // Optional: the owner's own value range in RM. Left empty, the backend
+  // suggests one. Filled in, it always wins (valueSource 'user').
+  final _valueMinController = TextEditingController();
+  final _valueMaxController = TextEditingController();
+
   bool _submitting = false;
   String? _error;
   bool _submitted = false;
@@ -485,6 +506,8 @@ class _AddListingScreenState
   void dispose() {
     _itemController.dispose();
     _brandController.dispose();
+    _valueMinController.dispose();
+    _valueMaxController.dispose();
     super.dispose();
   }
 
@@ -509,6 +532,19 @@ class _AddListingScreenState
         );
       }
 
+      final minText = _valueMinController.text.trim();
+      final maxText = _valueMaxController.text.trim();
+      final vMin = double.tryParse(minText);
+      final vMax = double.tryParse(maxText);
+      final hasValue = minText.isNotEmpty || maxText.isNotEmpty;
+      if (hasValue &&
+          (vMin == null || vMax == null || vMin < 0 || vMax < vMin)) {
+        throw Exception(
+          'Value range: enter both numbers, with the second at least '
+          'as large as the first (or leave both empty).',
+        );
+      }
+
       await FirebaseFirestore.instance
           .collection('listings')
           .add({
@@ -518,6 +554,11 @@ class _AddListingScreenState
         'brand': _brandController.text.trim(),
         'condition': _condition,
         'status': 'active',
+        if (hasValue) ...{
+          'valueMin': vMin,
+          'valueMax': vMax,
+          'valueSource': 'user',
+        },
         'createdAt':
             FieldValue.serverTimestamp(),
       });
@@ -526,6 +567,8 @@ class _AddListingScreenState
         _submitted = true;
         _itemController.clear();
         _brandController.clear();
+        _valueMinController.clear();
+        _valueMaxController.clear();
       });
     } catch (e) {
       setState(() {
@@ -666,6 +709,49 @@ class _AddListingScreenState
                     _condition = value;
                   });
                 },
+              ),
+
+              const SizedBox(height: 12),
+
+              // OPTIONAL VALUE RANGE (RM). Empty = suggested for you.
+              Row(
+                children: [
+                  Expanded(
+                    child: TextFormField(
+                      controller: _valueMinController,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: const InputDecoration(
+                        border: OutlineInputBorder(),
+                        labelText: 'Value from (RM)',
+                        hintText: 'optional',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: TextFormField(
+                      controller: _valueMaxController,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: const InputDecoration(
+                        border: OutlineInputBorder(),
+                        labelText: 'to (RM)',
+                        hintText: 'optional',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const Padding(
+                padding: EdgeInsets.only(top: 4),
+                child: Text(
+                  'Leave empty and we suggest a range; what you enter always '
+                  'wins. It is used to show how even a swap is.',
+                  style: TextStyle(color: Colors.grey, fontSize: 12),
+                ),
               ),
 
               const SizedBox(height: 20),

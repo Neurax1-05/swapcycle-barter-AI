@@ -89,13 +89,13 @@ def test_ai_arbitration_end_to_end(monkeypatch, wired):
     def fake_post(url, headers=None, json=None, timeout=None):
         seen["payload"] = json
         user = __import__("json").loads(json["messages"][1]["content"])
-        # pick whichever candidate contains Bella
-        idx = next(i for i, c in enumerate(user["candidates"], 1)
-                   if "Bella" in c["cycle"])
+        # the model only sees anonymous labels; cite whoever is urgent
+        urgent = next(m for m, c in user["qualitative_context"].items()
+                      if c.get("urgency"))
         return FakeHTTP({
-            "recommended_candidate": idx,
-            "reason": "Bella has an exam on Friday, so her urgency is high.",
-            "qualitative_factors_considered": ["Bella urgency: exam on Friday"],
+            "recommended_candidate": 1,
+            "reason": f"{urgent} has an exam on Friday, so their urgency is high.",
+            "qualitative_factors_considered": [f"{urgent} urgency: exam"],
             "limitations": ["Urgency is self-reported."],
             "suggested_adjustment": None,
             "confidence": 0.9,
@@ -110,6 +110,11 @@ def test_ai_arbitration_end_to_end(monkeypatch, wired):
     assert "b" in m["cycle"] and "a" not in m["cycle"]
     assert "Bella" in m["aiEvaluation"]["reason"]
 
-    # the AI only ever saw readable names, never Firestore ids
-    text = __import__("json").dumps(seen["payload"])
-    assert "Bella" in text and "Aiden" in text
+    # the AI only ever saw readable names, never Firestore ids, and only
+    # the members of the cycle it was asked to explain (not the loser)
+    sent = __import__("json").loads(seen["payload"]["messages"][1]["content"])
+    text = __import__("json").dumps(sent)
+    assert "Member" in text
+    assert not any(n in text for n in ("Bella", "Aiden", "Xena", "Yusuf"))
+    assert not any(u in sent["candidates"][0]["cycle"] for u in "abxy")
+    assert len(sent["candidates"]) == 1
