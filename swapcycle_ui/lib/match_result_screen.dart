@@ -366,7 +366,7 @@ class _MatchCardState extends State<MatchCard> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Exchange cycle (${_cycle.length}-way)',
+                    'Your ${_cycle.length}-way swap',
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
@@ -413,14 +413,34 @@ class _MatchCardState extends State<MatchCard> {
 
                     const SizedBox(height: 8),
 
-                    ...listings.map(
-                      (l) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Text(
-                          '• ${l.item} (${l.brand}) — from ${nameOf(l.owner)}',
-                        ),
-                      ),
-                    ),
+                    ...listings.map((l) {
+                      // Who receives this item? (exchanges: fromUser is the
+                      // buyer who receives listingId.)
+                      String? receiver;
+                      for (final e in (widget.data['exchanges'] as List? ??
+                          const [])) {
+                        if (e is Map && e['listingId'] == l.id) {
+                          receiver = '${e['fromUser']}';
+                        }
+                      }
+                      final what = l.brand.isEmpty
+                          ? l.item
+                          : '${l.item} (${l.brand})';
+                      final String line;
+                      if (receiver == _myUid) {
+                        line = '🎁  You get: $what, from ${nameOf(l.owner)}';
+                      } else if (l.owner == _myUid) {
+                        line = '📦  You give: $what'
+                            '${receiver == null ? '' : ', to ${nameOf(receiver)}'}';
+                      } else {
+                        line = '🔁  ${nameOf(l.owner)} gives $what'
+                            '${receiver == null ? '' : ' to ${nameOf(receiver)}'}';
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 3),
+                        child: Text(line),
+                      );
+                    }),
 
                     FairnessBadge(
                       exchanges:
@@ -484,11 +504,34 @@ class _MatchCardState extends State<MatchCard> {
 
             const SizedBox(height: 12),
 
-            if (utility != null)
-              Text('Total utility: ${utility.toStringAsFixed(2)}'),
-
-            if (fairness != null)
-              Text('Fairness score: ${fairness.toStringAsFixed(2)}'),
+            if (utility != null || fairness != null)
+              Theme(
+                data: Theme.of(context)
+                    .copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Why this match?',
+                    style: TextStyle(fontSize: 14),
+                  ),
+                  children: [
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        [
+                          if (utility != null)
+                            'Match strength: ${utility.toStringAsFixed(2)}',
+                          if (fairness != null)
+                            'Fairness: ${fairness.toStringAsFixed(2)} '
+                                '(1.0 = everyone gets equal value)',
+                        ].join('\n'),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                ),
+              ),
 
             if (aiReason != null && aiReason.isNotEmpty)
               _AiWhyCard(
@@ -555,7 +598,7 @@ class _MatchCardState extends State<MatchCard> {
                         child: Text(
                           timeUp
                               ? 'Time is up. This match is being released.'
-                              : 'Respond within ${_fmt(left)}',
+                              : 'Please reply within ${_fmt(left)}',
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
                             color: timeUp || urgent ? Colors.red : null,
@@ -565,7 +608,7 @@ class _MatchCardState extends State<MatchCard> {
                     ],
                   ),
                 ),
-              Text('$confirmedCount of ${_cycle.length} confirmed'),
+              Text('$confirmedCount of ${_cycle.length} have said yes'),
               const SizedBox(height: 4),
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,

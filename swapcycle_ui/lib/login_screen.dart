@@ -1,4 +1,5 @@
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
@@ -29,32 +30,48 @@ class _LoginScreenState extends State<LoginScreen> {
       _error = null;
     });
     try {
-      final googleSignIn = GoogleSignIn(
-        // Nudges Google's account picker toward the QIU workspace — a
-        // hint only. The blocking function is what actually enforces it.
-        hostedDomain: kAllowedDomain,
-      );
-      final googleUser = await googleSignIn.signIn();
-      if (googleUser == null) {
-        setState(() => _busy = false);
-        return; // user cancelled the picker
-      }
+      if (kIsWeb) {
+        // Browser: google_sign_in's popup flow does not hand back an id
+        // token, so use Firebase's own popup sign-in instead.
+        final provider = GoogleAuthProvider()
+          ..setCustomParameters({'hd': kAllowedDomain});
+        final result = await FirebaseAuth.instance.signInWithPopup(provider);
+        if (!_isAllowedEmail(result.user?.email ?? '')) {
+          await FirebaseAuth.instance.signOut();
+          setState(() {
+            _error = 'Please sign in with your @$kAllowedDomain account.';
+            _busy = false;
+          });
+          return;
+        }
+      } else {
+        final googleSignIn = GoogleSignIn(
+          // Nudges Google's account picker toward the QIU workspace — a
+          // hint only. The blocking function is what actually enforces it.
+          hostedDomain: kAllowedDomain,
+        );
+        final googleUser = await googleSignIn.signIn();
+        if (googleUser == null) {
+          setState(() => _busy = false);
+          return; // user cancelled the picker
+        }
 
-      if (!_isAllowedEmail(googleUser.email)) {
-        await googleSignIn.signOut();
-        setState(() {
-          _error = 'Please sign in with your @$kAllowedDomain account.';
-          _busy = false;
-        });
-        return;
-      }
+        if (!_isAllowedEmail(googleUser.email)) {
+          await googleSignIn.signOut();
+          setState(() {
+            _error = 'Please sign in with your @$kAllowedDomain account.';
+            _busy = false;
+          });
+          return;
+        }
 
-      final googleAuth = await googleUser.authentication;
-      final credential = GoogleAuthProvider.credential(
-        accessToken: googleAuth.accessToken,
-        idToken: googleAuth.idToken,
-      );
-      await FirebaseAuth.instance.signInWithCredential(credential);
+        final googleAuth = await googleUser.authentication;
+        final credential = GoogleAuthProvider.credential(
+          accessToken: googleAuth.accessToken,
+          idToken: googleAuth.idToken,
+        );
+        await FirebaseAuth.instance.signInWithCredential(credential);
+      }
       // If the blocking function rejects this user server-side, this
       // throws here with a FirebaseAuthException from the function.
 

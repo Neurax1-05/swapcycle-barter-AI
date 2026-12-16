@@ -31,13 +31,25 @@ class FairnessBadge extends StatelessWidget {
     final mine = ratios[myUid];
 
     final color = balanced ? Colors.green : Colors.orange;
-    final text = StringBuffer(
-      balanced ? 'Balanced swap' : 'Uneven swap',
-    )..write(' (value ratio ${fairness.toStringAsFixed(2)})');
-    if (mine != null) {
-      text.write(' · you receive ${(mine * 100).round()}% of what you give');
+    // Plain language instead of ratios and percentages.
+    final text = StringBuffer();
+    if (balanced) {
+      text.write('Fair swap: everyone gets roughly what they give.');
+    } else if (mine != null && mine >= 1.3) {
+      text.write(
+        'Good deal for you: you get about ${mine.toStringAsFixed(1)}x the '
+        'value you give. Someone else in this swap gets less, so they '
+        'might say no.',
+      );
+    } else if (mine != null && mine < 0.7) {
+      text.write(
+        'Heads up: you get back only about ${(mine * 100).round()}% of the '
+        'value you give.',
+      );
+    } else {
+      text.write('Not perfectly even, but fairly close.');
     }
-    text.write('. Values are estimates.');
+    text.write(' Values are rough estimates.');
 
     return Padding(
       padding: const EdgeInsets.only(top: 6),
