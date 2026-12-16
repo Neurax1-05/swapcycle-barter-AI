@@ -19,7 +19,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   // Client-side check is UX only — it stops most mistakes early, but the
   // real enforcement is the beforeSignIn/beforeUserCreated blocking
-  // function deployed to Cloud Functions (see functions/index.js).
+  // function deployed to Cloud Functions (see functions/main.py).
   bool _isAllowedEmail(String email) =>
       email.trim().toLowerCase().endsWith('@$kAllowedDomain');
 

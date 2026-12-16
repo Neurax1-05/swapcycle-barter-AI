@@ -176,6 +176,13 @@ describe('preferences', () => {
     await assertSucceeds(updateDoc(doc(qiu('alice'), 'preferences/p1'), { status: 'cancelled' }));
   });
 
+  test('listings accept only the known fields', async () => {
+    const ok = { ownerId: 'alice', status: 'active', ...GOOD };
+    await assertFails(setDoc(doc(qiu('alice'), 'listings/x1'), { ...ok, secretNotes: 'x'.repeat(5000) }));
+    await assertFails(setDoc(doc(qiu('alice'), 'listings/x2'), { ...ok, valueEstimatedAt: serverTimestamp() }));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'listings/x3'), { ...ok, createdAt: serverTimestamp() }));
+  });
+
   test('listing text is bounded', async () => {
     const ok = { ownerId: 'alice', status: 'active', ...GOOD };
     await assertFails(setDoc(doc(qiu('alice'), 'listings/s1'), { ...ok, item: 'x'.repeat(81) }));
@@ -388,6 +395,10 @@ describe('private chat', () => {
   test('location messages need numeric coordinates', async () => {
     await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob')), text('alice', { type: 'location', lat: 'x', lng: 'y' })));
     await assertSucceeds(setDoc(doc(qiu('alice'), chat('alice_bob', 'm2')), text('alice', { type: 'location', lat: 4.59, lng: 101.09 })));
+    await assertSucceeds(setDoc(doc(qiu('alice'), chat('alice_bob', 'm5')), text('alice', { type: 'location', lat: 4.59, lng: 101.09, placeName: 'QIU library' })));
+    await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob', 'm6')), text('alice', { type: 'location', lat: 4.59, lng: 101.09, placeName: 'x'.repeat(101) })));
+    await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob', 'm3')), text('alice', { type: 'location', lat: 95, lng: 101.09 })));
+    await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob', 'm4')), text('alice', { type: 'location', lat: 4.59, lng: 200 })));
   });
 
   test('chat is closed once the match is declined, expired or completed', async () => {

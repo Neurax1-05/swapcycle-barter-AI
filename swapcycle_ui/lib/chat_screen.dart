@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'consent_gate.dart' show showSafetyTips;
+import 'meetup_picker.dart';
 
 /// Max size of a compressed photo stored inline in a Firestore document.
 /// (A Firestore document is capped at 1 MiB and base64 adds ~33%.)
@@ -214,6 +215,22 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
+  /// Suggest a public meet-up spot picked on the map (safer than sharing
+  /// your exact GPS position).
+  Future<void> _shareSpot() async {
+    final spot = await Navigator.push<PickedSpot>(
+      context,
+      MaterialPageRoute(builder: (_) => const MeetupPicker()),
+    );
+    if (spot == null) return;
+    await _run(() => _post({
+          'type': 'location',
+          'lat': spot.position.latitude,
+          'lng': spot.position.longitude,
+          'placeName': spot.name,
+        }));
+  }
+
   // ------------------------------------------------------------ attach UI
 
   void _openAttachSheet() {
@@ -236,6 +253,14 @@ class _ChatScreenState extends State<ChatScreen> {
               onTap: () {
                 Navigator.pop(ctx);
                 _sendImage(ImageSource.camera);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.place_outlined),
+              title: const Text('Suggest a meet-up spot'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _shareSpot();
               },
             ),
             ListTile(
@@ -382,6 +407,7 @@ class _MessageBubble extends StatelessWidget {
         return _LocationCard(
           lat: (m['lat'] as num).toDouble(),
           lng: (m['lng'] as num).toDouble(),
+          placeName: m['placeName'] as String?,
         );
       default:
         return Text(m['text'] as String? ?? '');
@@ -509,7 +535,9 @@ class _Base64ImageState extends State<_Base64Image> {
 class _LocationCard extends StatelessWidget {
   final double lat;
   final double lng;
-  const _LocationCard({required this.lat, required this.lng});
+  final String? placeName;
+  const _LocationCard(
+      {required this.lat, required this.lng, this.placeName});
 
   Future<void> _open(BuildContext context) async {
     final uri = Uri.parse(
@@ -530,12 +558,18 @@ class _LocationCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.location_on, size: 20),
-              SizedBox(width: 6),
-              Text('Shared location',
-                  style: TextStyle(fontWeight: FontWeight.w600)),
+              const Icon(Icons.location_on, size: 20),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  placeName == null || placeName!.isEmpty
+                      ? 'Shared location'
+                      : placeName!,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 4),

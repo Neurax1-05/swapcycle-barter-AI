@@ -31,6 +31,15 @@ service cloud.firestore {
 
     // Bounded free text, so a title cannot be stuffed with other people's
     // search terms and a document cannot be made huge.
+    // Only these fields may exist on a listing (stops people parking large
+    // or unreviewed free text on a document other students will read).
+    function listingFieldsOk(d) {
+      return d.keys().hasOnly(
+        ['ownerId', 'item', 'category', 'brand', 'condition', 'status',
+         'valueMin', 'valueMax', 'valueSource', 'valueEstimatedAt',
+         'photoUrls', 'createdAt']);
+    }
+
     function validListingText(d) {
       return d.item is string && d.item.size() > 0 && d.item.size() <= 80
         && d.get('brand', '') is string && d.get('brand', '').size() <= 40
@@ -56,6 +65,7 @@ service cloud.firestore {
         && !('valueEstimatedAt' in request.resource.data)
         && validPhotos(request.resource.data)
         && validListingText(request.resource.data)
+        && listingFieldsOk(request.resource.data)
         && (
           // no value given: the backend will suggest one
           (!('valueMin' in request.resource.data)
@@ -77,6 +87,7 @@ service cloud.firestore {
              == resource.data.get('valueEstimatedAt', null)
         && validPhotos(request.resource.data)
         && validListingText(request.resource.data)
+        && listingFieldsOk(request.resource.data)
         && (
           valueUnchanged(request.resource.data, resource.data)
           || (validRange(request.resource.data)
@@ -224,7 +235,7 @@ service cloud.firestore {
           // Only the fields the app sends, server timestamp, bounded size.
           && request.resource.data.keys().hasOnly(
                ['senderId', 'senderName', 'createdAt', 'type', 'text',
-                'imageBase64', 'lat', 'lng'])
+                'imageBase64', 'lat', 'lng', 'placeName'])
           && request.resource.data.createdAt == request.time
           && (!('senderName' in request.resource.data)
               || (request.resource.data.senderName is string
@@ -238,9 +249,14 @@ service cloud.firestore {
           && (request.resource.data.get('type', 'text') != 'image'
               || (request.resource.data.imageBase64 is string
                   && request.resource.data.imageBase64.size() <= 850000))
+          && (!('placeName' in request.resource.data)
+              || (request.resource.data.placeName is string
+                  && request.resource.data.placeName.size() <= 100))
           // Locations must carry numeric coordinates.
           && (request.resource.data.get('type', 'text') != 'location'
-              || (request.resource.data.lat is number && request.resource.data.lng is number));
+              || (request.resource.data.lat is number && request.resource.data.lng is number
+                  && request.resource.data.lat >= -90 && request.resource.data.lat <= 90
+                  && request.resource.data.lng >= -180 && request.resource.data.lng <= 180));
 
         // Soft delete: the sender may hide their own message. The text/photo
         // stays in the database (audit trail for moderation) until the

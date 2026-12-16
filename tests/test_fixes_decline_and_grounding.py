@@ -49,7 +49,9 @@ class FakeDB:
     def __init__(self, matches): self.matches = matches
     def collection(self, name): return self
     def where(self, f, op, vals):
-        self.vals = vals; return self
+        if f == "status":
+            self.vals = vals
+        return self
     def stream(self):
         return [FakeDoc(m) for m in self.matches if m["status"] in self.vals]
 

@@ -1,0 +1,316 @@
+diff -ruN -x .git -x node_modules v3_base/firestore.rules v3/swapcycle-barter-AI-main/firestore.rules
+--- v3_base/firestore.rules	2026-12-15 12:47:32.197003095 +0800
++++ v3/swapcycle-barter-AI-main/firestore.rules	2026-12-15 12:47:15.967273336 +0800
+@@ -235,7 +235,7 @@
+           // Only the fields the app sends, server timestamp, bounded size.
+           && request.resource.data.keys().hasOnly(
+                ['senderId', 'senderName', 'createdAt', 'type', 'text',
+-                'imageBase64', 'lat', 'lng'])
++                'imageBase64', 'lat', 'lng', 'placeName'])
+           && request.resource.data.createdAt == request.time
+           && (!('senderName' in request.resource.data)
+               || (request.resource.data.senderName is string
+@@ -249,6 +249,9 @@
+           && (request.resource.data.get('type', 'text') != 'image'
+               || (request.resource.data.imageBase64 is string
+                   && request.resource.data.imageBase64.size() <= 850000))
++          && (!('placeName' in request.resource.data)
++              || (request.resource.data.placeName is string
++                  && request.resource.data.placeName.size() <= 100))
+           // Locations must carry numeric coordinates.
+           && (request.resource.data.get('type', 'text') != 'location'
+               || (request.resource.data.lat is number && request.resource.data.lng is number
+diff -ruN -x .git -x node_modules v3_base/swapcycle_ui/lib/chat_screen.dart v3/swapcycle-barter-AI-main/swapcycle_ui/lib/chat_screen.dart
+--- v3_base/swapcycle_ui/lib/chat_screen.dart	2026-12-15 12:47:32.185752919 +0800
++++ v3/swapcycle-barter-AI-main/swapcycle_ui/lib/chat_screen.dart	2026-12-15 12:47:15.966749926 +0800
+@@ -9,6 +9,7 @@
+ import 'package:url_launcher/url_launcher.dart';
+ 
+ import 'consent_gate.dart' show showSafetyTips;
++import 'meetup_picker.dart';
+ 
+ /// Max size of a compressed photo stored inline in a Firestore document.
+ /// (A Firestore document is capped at 1 MiB and base64 adds ~33%.)
+@@ -214,6 +215,22 @@
+     });
+   }
+ 
++  /// Suggest a public meet-up spot picked on the map (safer than sharing
++  /// your exact GPS position).
++  Future<void> _shareSpot() async {
++    final spot = await Navigator.push<PickedSpot>(
++      context,
++      MaterialPageRoute(builder: (_) => const MeetupPicker()),
++    );
++    if (spot == null) return;
++    await _run(() => _post({
++          'type': 'location',
++          'lat': spot.position.latitude,
++          'lng': spot.position.longitude,
++          'placeName': spot.name,
++        }));
++  }
++
+   // ------------------------------------------------------------ attach UI
+ 
+   void _openAttachSheet() {
+@@ -239,6 +256,14 @@
+               },
+             ),
+             ListTile(
++              leading: const Icon(Icons.place_outlined),
++              title: const Text('Suggest a meet-up spot'),
++              onTap: () {
++                Navigator.pop(ctx);
++                _shareSpot();
++              },
++            ),
++            ListTile(
+               leading: const Icon(Icons.location_on_outlined),
+               title: const Text('Share my location'),
+               onTap: () {
+@@ -382,6 +407,7 @@
+         return _LocationCard(
+           lat: (m['lat'] as num).toDouble(),
+           lng: (m['lng'] as num).toDouble(),
++          placeName: m['placeName'] as String?,
+         );
+       default:
+         return Text(m['text'] as String? ?? '');
+@@ -509,7 +535,9 @@
+ class _LocationCard extends StatelessWidget {
+   final double lat;
+   final double lng;
+-  const _LocationCard({required this.lat, required this.lng});
++  final String? placeName;
++  const _LocationCard(
++      {required this.lat, required this.lng, this.placeName});
+ 
+   Future<void> _open(BuildContext context) async {
+     final uri = Uri.parse(
+@@ -530,12 +558,18 @@
+       child: Column(
+         crossAxisAlignment: CrossAxisAlignment.start,
+         children: [
+-          const Row(
++          Row(
+             children: [
+-              Icon(Icons.location_on, size: 20),
+-              SizedBox(width: 6),
+-              Text('Shared location',
+-                  style: TextStyle(fontWeight: FontWeight.w600)),
++              const Icon(Icons.location_on, size: 20),
++              const SizedBox(width: 6),
++              Expanded(
++                child: Text(
++                  placeName == null || placeName!.isEmpty
++                      ? 'Shared location'
++                      : placeName!,
++                  style: const TextStyle(fontWeight: FontWeight.w600),
++                ),
++              ),
+             ],
+           ),
+           const SizedBox(height: 4),
+diff -ruN -x .git -x node_modules v3_base/swapcycle_ui/lib/meetup_picker.dart v3/swapcycle-barter-AI-main/swapcycle_ui/lib/meetup_picker.dart
+--- v3_base/swapcycle_ui/lib/meetup_picker.dart	1970-01-01 07:30:00.000000000 +0730
++++ v3/swapcycle-barter-AI-main/swapcycle_ui/lib/meetup_picker.dart	2026-12-15 12:47:15.907172600 +0800
+@@ -0,0 +1,148 @@
++import 'package:flutter/material.dart';
++import 'package:flutter_map/flutter_map.dart';
++import 'package:latlong2/latlong.dart';
++
++import 'meetup_spots.dart';
++
++/// What the picker returns: a name and a position.
++class PickedSpot {
++  final String name;
++  final LatLng position;
++  const PickedSpot(this.name, this.position);
++}
++
++/// OpenStreetMap picker (free, no API key). Tap a blue marker to choose an
++/// approved public spot, or tap anywhere on the map to drop a custom pin
++/// (the app reminds the user to pick a public place).
++class MeetupPicker extends StatefulWidget {
++  const MeetupPicker({super.key});
++
++  @override
++  State<MeetupPicker> createState() => _MeetupPickerState();
++}
++
++class _MeetupPickerState extends State<MeetupPicker> {
++  PickedSpot? _selected;
++  bool _custom = false;
++
++  void _pickSpot(MeetupSpot s) => setState(() {
++        _selected = PickedSpot(s.name, s.position);
++        _custom = false;
++      });
++
++  void _dropPin(LatLng p) => setState(() {
++        _selected = PickedSpot('Custom pin', p);
++        _custom = true;
++      });
++
++  Future<void> _confirm() async {
++    final s = _selected;
++    if (s == null) return;
++    if (_custom) {
++      final ok = await showDialog<bool>(
++        context: context,
++        builder: (ctx) => AlertDialog(
++          title: const Text('Is this a public place?'),
++          content: const Text(
++            'Only share a busy, public spot (campus, mall, cafe). '
++            'Never pin your home or hostel room.',
++          ),
++          actions: [
++            TextButton(
++              onPressed: () => Navigator.pop(ctx, false),
++              child: const Text('Change'),
++            ),
++            FilledButton(
++              onPressed: () => Navigator.pop(ctx, true),
++              child: const Text('It is public'),
++            ),
++          ],
++        ),
++      );
++      if (ok != true) return;
++    }
++    if (mounted) Navigator.pop(context, s);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final scheme = Theme.of(context).colorScheme;
++    return Scaffold(
++      appBar: AppBar(title: const Text('Choose a meet-up spot')),
++      body: Column(
++        children: [
++          Expanded(
++            child: FlutterMap(
++              options: MapOptions(
++                initialCenter: kMapCenter,
++                initialZoom: 14,
++                onTap: (_, p) => _dropPin(p),
++              ),
++              children: [
++                TileLayer(
++                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
++                  // Required by the OpenStreetMap tile policy.
++                  userAgentPackageName: 'com.example.swapcycle_ui',
++                ),
++                MarkerLayer(
++                  markers: [
++                    for (final s in kMeetupSpots)
++                      Marker(
++                        point: s.position,
++                        width: 44,
++                        height: 44,
++                        child: GestureDetector(
++                          onTap: () => _pickSpot(s),
++                          child: Icon(Icons.place,
++                              size: 40, color: scheme.primary),
++                        ),
++                      ),
++                    if (_selected != null && _custom)
++                      Marker(
++                        point: _selected!.position,
++                        width: 44,
++                        height: 44,
++                        child: const Icon(Icons.push_pin,
++                            size: 36, color: Colors.red),
++                      ),
++                  ],
++                ),
++                const RichAttributionWidget(
++                  attributions: [
++                    TextSourceAttribution('© OpenStreetMap contributors'),
++                  ],
++                ),
++              ],
++            ),
++          ),
++          SafeArea(
++            top: false,
++            child: Padding(
++              padding: const EdgeInsets.all(12),
++              child: Column(
++                mainAxisSize: MainAxisSize.min,
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(
++                    _selected == null
++                        ? 'Tap a blue marker (safe spot) or tap the map to drop a pin.'
++                        : _selected!.name,
++                    style: const TextStyle(fontWeight: FontWeight.w600),
++                  ),
++                  const SizedBox(height: 8),
++                  SizedBox(
++                    width: double.infinity,
++                    child: FilledButton(
++                      onPressed: _selected == null ? null : _confirm,
++                      child: const Text('Send this spot'),
++                    ),
++                  ),
++                ],
++              ),
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
+diff -ruN -x .git -x node_modules v3_base/swapcycle_ui/lib/meetup_spots.dart v3/swapcycle-barter-AI-main/swapcycle_ui/lib/meetup_spots.dart
+--- v3_base/swapcycle_ui/lib/meetup_spots.dart	1970-01-01 07:30:00.000000000 +0730
++++ v3/swapcycle-barter-AI-main/swapcycle_ui/lib/meetup_spots.dart	2026-12-15 12:47:15.905654275 +0800
+@@ -0,0 +1,22 @@
++import 'package:latlong2/latlong.dart';
++
++/// A public, safe place to hand over an item.
++class MeetupSpot {
++  final String name;
++  final LatLng position;
++  const MeetupSpot(this.name, this.position);
++}
++
++/// Where the map opens (Ipoh city centre).
++const LatLng kMapCenter = LatLng(4.5975, 101.0901);
++
++/// PROTOTYPE LIST: replace the names and coordinates with real, public
++/// meet-up places near QIU (library, canteen, security-guarded lobby, a mall
++/// food court...). The coordinates below are placeholders at the map centre.
++/// To check a spot: open it in OpenStreetMap, right-click the place and
++/// choose "Show address" / copy the latitude and longitude.
++const List<MeetupSpot> kMeetupSpots = [
++  MeetupSpot('QIU main entrance (TODO coordinates)', LatLng(4.5975, 101.0901)),
++  MeetupSpot('QIU library (TODO coordinates)', LatLng(4.5978, 101.0905)),
++  MeetupSpot('QIU canteen (TODO coordinates)', LatLng(4.5972, 101.0897)),
++];
+diff -ruN -x .git -x node_modules v3_base/swapcycle_ui/pubspec.yaml v3/swapcycle-barter-AI-main/swapcycle_ui/pubspec.yaml
+--- v3_base/swapcycle_ui/pubspec.yaml	2026-12-15 12:47:32.187303547 +0800
++++ v3/swapcycle-barter-AI-main/swapcycle_ui/pubspec.yaml	2026-12-15 12:47:15.961002514 +0800
+@@ -40,6 +40,8 @@
+   image_picker: ^1.2.3
+   geolocator: ^14.0.3
+   url_launcher: ^6.3.2
++  flutter_map: ^7.0.2
++  latlong2: ^0.9.1
+ dev_dependencies:
+   flutter_test:
+     sdk: flutter
+diff -ruN -x .git -x node_modules v3_base/tests/rules/firestore.rules.test.js v3/swapcycle-barter-AI-main/tests/rules/firestore.rules.test.js
+--- v3_base/tests/rules/firestore.rules.test.js	2026-12-15 12:47:32.202028518 +0800
++++ v3/swapcycle-barter-AI-main/tests/rules/firestore.rules.test.js	2026-12-15 12:47:15.967999923 +0800
+@@ -395,6 +395,8 @@
+   test('location messages need numeric coordinates', async () => {
+     await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob')), text('alice', { type: 'location', lat: 'x', lng: 'y' })));
+     await assertSucceeds(setDoc(doc(qiu('alice'), chat('alice_bob', 'm2')), text('alice', { type: 'location', lat: 4.59, lng: 101.09 })));
++    await assertSucceeds(setDoc(doc(qiu('alice'), chat('alice_bob', 'm5')), text('alice', { type: 'location', lat: 4.59, lng: 101.09, placeName: 'QIU library' })));
++    await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob', 'm6')), text('alice', { type: 'location', lat: 4.59, lng: 101.09, placeName: 'x'.repeat(101) })));
+     await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob', 'm3')), text('alice', { type: 'location', lat: 95, lng: 101.09 })));
+     await assertFails(setDoc(doc(qiu('alice'), chat('alice_bob', 'm4')), text('alice', { type: 'location', lat: 4.59, lng: 200 })));
+   });

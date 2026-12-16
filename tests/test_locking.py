@@ -27,6 +27,8 @@ class MatchesCollection:
         self.asked = None
 
     def where(self, field, op, value):
+        if field == "createdAt":      # recency window: fixtures are all recent
+            return self
         assert (field, op) == ("status", "in")
         self.asked = value
         self.rows = [r for r in self.rows if r.get("status") in value]

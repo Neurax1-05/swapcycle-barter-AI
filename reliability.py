@@ -253,6 +253,32 @@ def apply_match_outcome(db, match_id, now=None, cfg=DEFAULT_RELIABILITY):
     )
 
 
+def retire_fulfilled_preferences(db, uids, completed_at):
+    """A completed trade fulfils the members' earlier wants: mark their
+    processed preferences submitted before it as 'fulfilled', so they never
+    match again (this replaces re-reading every completed match forever).
+    Returns how many were retired."""
+    completed_at = _as_aware(completed_at)
+    if completed_at is None:
+        return 0
+    retired = 0
+    for uid in uids:
+        docs = (
+            db.collection("preferences")
+            .where("userId", "==", uid)
+            .where("status", "==", "processed")
+            .stream()
+        )
+        for p in docs:
+            submitted = _as_aware((p.to_dict() or {}).get("submittedAt"))
+            if submitted is not None and submitted <= completed_at:
+                db.collection("preferences").document(p.id).update(
+                    {"status": "fulfilled"}
+                )
+                retired += 1
+    return retired
+
+
 def process_match_outcomes(db, now=None, cfg=DEFAULT_RELIABILITY):
     """Housekeeping step: score every finished match not yet scored.
 
@@ -268,11 +294,21 @@ def process_match_outcomes(db, now=None, cfg=DEFAULT_RELIABILITY):
         .stream()
     )
     for doc in docs:
-        if (doc.to_dict() or {}).get("status") not in TERMINAL_STATUSES:
+        data = doc.to_dict() or {}
+        if data.get("status") not in TERMINAL_STATUSES:
             continue
         try:
             if apply_match_outcome(db, doc.id, now, cfg) is not None:
                 scored += 1
+                if data.get("status") == "completed":
+                    try:
+                        retire_fulfilled_preferences(
+                            db,
+                            data.get("cycle") or [],
+                            getattr(doc, "update_time", None),
+                        )
+                    except Exception as exc:
+                        print(f"    WARNING: could not retire wants: {exc}")
         except Exception as exc:
             print(f"    WARNING: could not score match {doc.id}: {exc}")
     if scored:

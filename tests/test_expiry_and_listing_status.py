@@ -39,6 +39,8 @@ class Coll:
         return Ref(self.store, key)
 
     def where(self, field, op, value):
+        if op in (">", "<"):          # recency window: fixtures are all recent
+            return Coll(self.store, self.rows)
         ok = (lambda v: v in value) if op == "in" else (lambda v: v == value)
         return Coll(self.store, [k for k in self.rows
                                  if ok(self.store[k].get(field))])

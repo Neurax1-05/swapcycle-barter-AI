@@ -32,7 +32,17 @@ ALLOWED_DOMAIN = "qiu.edu.my"
 # 1. Domain lock
 # ------------------------------------------------------------------
 
-def _assert_allowed_domain(email: str | None) -> None:
+def _assert_allowed_domain(
+    email: str | None, email_verified: bool | None = True
+) -> None:
+    # Firestore rules also require a verified email, so an unverified account
+    # could never use the app anyway; refuse it up front (also stops someone
+    # pre-registering a classmate's address with a password).
+    if email_verified is False:
+        raise HttpsError(
+            code="permission-denied",
+            message="Please use a verified @" + ALLOWED_DOMAIN + " account.",
+        )
     if not email or not email.lower().endswith(f"@{ALLOWED_DOMAIN}"):
         # Raising here blocks the sign-up/sign-in entirely, before any
         # user record is created. This is the real enforcement boundary --
@@ -47,7 +57,9 @@ def _assert_allowed_domain(email: str | None) -> None:
 # Google sign-in, etc.)
 @identity_fn.before_user_created()
 def restrict_sign_up_domain(event: AuthBlockingEvent) -> BeforeCreateResponse | None:
-    _assert_allowed_domain(event.data.email)
+    _assert_allowed_domain(
+        event.data.email, getattr(event.data, "email_verified", True)
+    )
     return None
 
 
@@ -55,7 +67,9 @@ def restrict_sign_up_domain(event: AuthBlockingEvent) -> BeforeCreateResponse | 
 # where an account somehow already exists with a non-QIU email.
 @identity_fn.before_user_signed_in()
 def restrict_sign_in_domain(event: AuthBlockingEvent) -> BeforeSignInResponse | None:
-    _assert_allowed_domain(event.data.email)
+    _assert_allowed_domain(
+        event.data.email, getattr(event.data, "email_verified", True)
+    )
     return None
 
 
@@ -91,14 +105,21 @@ _RUN_OPTIONS = dict(
 )
 
 
-def _run_matching(reason: str) -> None:
+def _run_matching(reason: str, sweep: bool = False) -> None:
     print(f"{reason}: running matching pipeline")
     try:
         # Imported here so a problem in the engine shows up in this
         # function's logs instead of breaking every function at load time.
         import firestore_bridge
 
-        summary = firestore_bridge.run_matching(firestore.client())
+        db = firestore.client()
+        # The scheduled sweep only does cheap housekeeping unless something
+        # actually needs matching (see firestore_bridge.run_sweep).
+        summary = (
+            firestore_bridge.run_sweep(db)
+            if sweep
+            else firestore_bridge.run_matching(db)
+        )
         print(f"Matching finished: {summary}")
     except Exception:
         print("Matching run failed:")
@@ -155,4 +176,4 @@ def run_matching_on_match_change(
     max_instances=1,
 )
 def run_matching_scheduled(event: scheduler_fn.ScheduledEvent) -> None:
-    _run_matching("Scheduled sweep")
+    _run_matching("Scheduled sweep", sweep=True)

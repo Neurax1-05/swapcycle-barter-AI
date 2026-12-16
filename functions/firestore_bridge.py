@@ -502,6 +502,7 @@ def fetch_active_listings(db):
                 "status",
                 "active",
             ),
+            "createdAt": data.get("createdAt"),
             # 'ai' | 'user' | '' (no value range yet; see listing_value.py)
             "valueSource": data.get(
                 "valueSource",
@@ -518,6 +519,34 @@ def fetch_active_listings(db):
     )
 
     return listings
+
+
+MAX_LISTINGS_PER_USER = int(os.getenv("SWAP_MAX_LISTINGS_PER_USER", "20"))
+
+
+def cap_listings_per_owner(listings, cap=None):
+    """Keep each owner's oldest `cap` active listings. Rules cannot count
+    documents, so this bounds how much one account can stuff into the graph
+    (and how many AI value estimates it can cost)."""
+    cap = MAX_LISTINGS_PER_USER if cap is None else cap
+    if cap <= 0:
+        return listings
+    def stamp(listing):
+        t = timestamp_value(listing.get("createdAt"))
+        return t if isinstance(t, (int, float)) else 0
+
+    ordered = sorted(listings, key=lambda l: (stamp(l), str(l.get("id", ""))))
+    seen = {}
+    kept = []
+    for listing in ordered:
+        owner = listing.get("ownerId", "")
+        seen[owner] = seen.get(owner, 0) + 1
+        if seen[owner] <= cap:
+            kept.append(listing)
+    dropped = len(listings) - len(kept)
+    if dropped:
+        print(f"    {dropped} listing(s) over the per-user cap ignored.")
+    return kept
 
 
 # ============================================================
@@ -1630,15 +1659,39 @@ def acquire_run_lock(db, owner, now=None, lease_seconds=RUN_LEASE_SECONDS):
     )
 
 
-def release_run_lock(db, owner):
-    """Release; returns True if another trigger asked for a re-run."""
-    ref = _run_lock_ref(db)
-    snap = ref.get()
+def _release_txn(transaction, ref, owner, keep_request):
+    snap = ref.get(transaction=transaction)
     data = snap.to_dict() or {} if snap.exists else {}
     if data.get("owner") != owner:
         return False
-    ref.set({"owner": None, "leaseUntil": None, "rerunRequested": False})
-    return bool(data.get("rerunRequested"))
+    requested = bool(data.get("rerunRequested"))
+    transaction.set(
+        ref,
+        {
+            "owner": None,
+            "leaseUntil": None,
+            # A request we could not serve (re-run budget used up) stays
+            # visible so the next sweep runs instead of dropping it.
+            "rerunRequested": bool(keep_request and requested),
+        },
+    )
+    return requested
+
+
+def release_run_lock(db, owner, keep_request=False):
+    """Release (atomically); returns True if another trigger asked for a
+    re-run while we held the lock."""
+    if not hasattr(db, "transaction"):
+        ref = _run_lock_ref(db)
+        snap = ref.get()
+        data = snap.to_dict() or {} if snap.exists else {}
+        if data.get("owner") != owner:
+            return False
+        ref.set({"owner": None, "leaseUntil": None, "rerunRequested": False})
+        return bool(data.get("rerunRequested"))
+    return firestore.transactional(_release_txn)(
+        db.transaction(), _run_lock_ref(db), owner, keep_request
+    )
 
 
 # ============================================================
@@ -2139,6 +2192,21 @@ def run_ai_cycle_evaluation(
 OPEN_MATCH_STATUSES = ("pending", "confirmed")
 LOCKING_LISTING_STATUSES = ("pending", "confirmed", "completed")
 
+# Matching only needs RECENT history. Reading every match ever made on every
+# run (and the scheduler runs every 5 minutes) makes cost grow forever, so
+# queries are bounded by createdAt (needs the composite index on
+# status + createdAt in firestore.indexes.json). The window must outlive any
+# open match, so it is never shorter than the confirmed-trade timeout.
+COMPLETED_LOOKBACK_DAYS = max(
+    float(os.getenv("SWAP_COMPLETED_LOOKBACK_DAYS", "60")),
+    CONFIRMED_TTL_DAYS + 7,
+)
+FORBIDDEN_LOOKBACK_DAYS = float(os.getenv("SWAP_FORBIDDEN_LOOKBACK_DAYS", "90"))
+
+
+def _since(days, now=None):
+    return (now or datetime.now(timezone.utc)) - timedelta(days=days)
+
 
 def fetch_locked_state(db):
     """Read matches and return (locked_users, locked_listing_ids,
@@ -2152,6 +2220,7 @@ def fetch_locked_state(db):
     docs = (
         db.collection("matches")
         .where("status", "in", list(LOCKING_LISTING_STATUSES))
+        .where("createdAt", ">", _since(COMPLETED_LOOKBACK_DAYS))
         .stream()
     )
 
@@ -2195,6 +2264,7 @@ def fetch_forbidden_cycles(db):
     docs = (
         db.collection("matches")
         .where("status", "in", list(FAILED_MATCH_STATUSES))
+        .where("createdAt", ">", _since(FORBIDDEN_LOOKBACK_DAYS))
         .stream()
     )
     for doc in docs:
@@ -2260,6 +2330,24 @@ def _as_datetime(value):
     return value
 
 
+def _guarded_update(db, doc, data):
+    """Update `doc` only if it has not changed since it was read (a client
+    may have confirmed it in the meantime). Returns False if it changed."""
+    ref = db.collection("matches").document(doc.id)
+    update_time = getattr(doc, "update_time", None)
+    if update_time is None or not hasattr(db, "write_option"):
+        ref.update(data)
+        return True
+    try:
+        ref.update(data, option=db.write_option(last_update_time=update_time))
+        return True
+    except Exception as exc:  # FailedPrecondition: changed under us
+        if "precondition" in type(exc).__name__.lower() or "FAILED_PRECONDITION" in str(exc):
+            print(f"    {doc.id} changed while expiring; left alone.")
+            return False
+        raise
+
+
 def expire_stale_matches(db, now=None):
     """Pending matches past their expiresAt become 'expired', which frees
     every member for the next run. Matches written before expiresAt existed
@@ -2289,17 +2377,15 @@ def expire_stale_matches(db, now=None):
             deadline = created + ttl
 
         if deadline <= now:
-            (
-                db.collection("matches")
-                .document(doc.id)
-                .update(
-                    {
-                        "status": "expired",
-                        "expiredAt": firestore.SERVER_TIMESTAMP,
-                    }
-                )
-            )
-            expired += 1
+            if _guarded_update(
+                db,
+                doc,
+                {
+                    "status": "expired",
+                    "expiredAt": firestore.SERVER_TIMESTAMP,
+                },
+            ):
+                expired += 1
 
     # Confirmed trades that never complete would lock everyone forever.
     confirmed_ttl = timedelta(days=CONFIRMED_TTL_DAYS)
@@ -2310,14 +2396,16 @@ def expire_stale_matches(db, now=None):
         created = _as_datetime(data.get("createdAt"))
         if created is None or created + confirmed_ttl > now:
             continue
-        db.collection("matches").document(doc.id).update(
+        if _guarded_update(
+            db,
+            doc,
             {
                 "status": "expired",
                 "expiredFrom": "confirmed",
                 "expiredAt": firestore.SERVER_TIMESTAMP,
-            }
-        )
-        expired += 1
+            },
+        ):
+            expired += 1
 
     if expired:
         print(f"    {expired} stale match(es) expired.")
@@ -2333,7 +2421,8 @@ def sync_listing_statuses(db):
       listing in a completed match         -> 'traded'
       'in_trade' but no open match any more -> back to 'active'
 
-    Returns the number of listings changed."""
+    Reads recent matches once and the not-yet-final listings once (no
+    per-listing reads). Returns the number of listings changed."""
 
     in_trade = set()
     traded = set()
@@ -2341,6 +2430,7 @@ def sync_listing_statuses(db):
     docs = (
         db.collection("matches")
         .where("status", "in", list(LOCKING_LISTING_STATUSES))
+        .where("createdAt", ">", _since(COMPLETED_LOOKBACK_DAYS))
         .stream()
     )
 
@@ -2357,26 +2447,18 @@ def sync_listing_statuses(db):
     changed = 0
     listings = db.collection("listings")
 
-    for listing_id, target in (
-        [(i, "traded") for i in sorted(traded)]
-        + [(i, "in_trade") for i in sorted(in_trade)]
-    ):
-        snap = listings.document(listing_id).get()
-
-        if not snap.exists:
+    for doc in listings.where("status", "in", ["active", "in_trade"]).stream():
+        current = (doc.to_dict() or {}).get("status")
+        if doc.id in traded:
+            target = "traded"
+        elif doc.id in in_trade:
+            target = "in_trade"
+        elif current == "in_trade":
+            target = "active"      # no open match any more
+        else:
             continue
-
-        if (snap.to_dict() or {}).get("status") != target:
-            listings.document(listing_id).update({"status": target})
-            changed += 1
-
-    stuck = (
-        listings.where("status", "==", "in_trade").stream()
-    )
-
-    for doc in stuck:
-        if doc.id not in in_trade and doc.id not in traded:
-            listings.document(doc.id).update({"status": "active"})
+        if current != target:
+            listings.document(doc.id).update({"status": target})
             changed += 1
 
     if changed:
@@ -2431,6 +2513,7 @@ def housekeeping(db):
 
     # Order matters: expire first, so the matches that just expired are
     # scored for reliability in the same pass.
+    freed = 0
     for step in (
         expire_stale_matches,
         process_match_outcomes,
@@ -2438,9 +2521,12 @@ def housekeeping(db):
         purge_old_chats,
     ):
         try:
-            step(db)
+            result = step(db)
+            if step in (expire_stale_matches, process_match_outcomes):
+                freed += int(result or 0)
         except Exception as exc:
             print(f"    WARNING: {step.__name__} failed: {exc}")
+    return freed
 
 
 def _run_matching_once(
@@ -2449,6 +2535,7 @@ def _run_matching_once(
     dry_run=False,
     no_ai=False,
     max_cycle_length=4,
+    skip_housekeeping=False,
 ):
     """Run the whole matching pipeline against an already-initialised
     Firestore client `db`.
@@ -2461,15 +2548,17 @@ def _run_matching_once(
 
     # Expire stale pending matches and sync listing statuses first, so
     # freed people and items are part of this run.
-    if not dry_run:
+    if not dry_run and not skip_housekeeping:
         housekeeping(db)
 
     # ========================================================
     # LISTINGS
     # ========================================================
 
-    listings = fetch_active_listings(
-        db
+    listings = cap_listings_per_owner(
+        fetch_active_listings(
+            db
+        )
     )
 
     if not dry_run and not no_ai and AI_EVALUATOR_AVAILABLE:
@@ -2928,14 +3017,18 @@ def run_matching(
 
     summary = {"status": "nothing_to_process", "matched_cycles": 0}
     try:
-        for _ in range(max_reruns + 1):
+        for attempt in range(max_reruns + 1):
             summary = _run_matching_once(
                 db,
                 dry_run=dry_run,
                 no_ai=no_ai,
                 max_cycle_length=max_cycle_length,
             )
-            if not release_run_lock(db, owner):
+            last = attempt == max_reruns
+            if not release_run_lock(db, owner, keep_request=last):
+                owner = None
+                break
+            if last:           # request stays flagged for the next sweep
                 owner = None
                 break
             # A trigger arrived while we ran: take the lock again and re-run.
@@ -2946,6 +3039,47 @@ def run_matching(
         if owner:
             release_run_lock(db, owner)
     return summary
+
+
+def _has_pending_work(db):
+    """Cheap check used by the scheduled sweep: any request waiting for the
+    AI, or a re-run request that was not served?"""
+    try:
+        snap = _run_lock_ref(db).get()
+        if snap.exists and (snap.to_dict() or {}).get("rerunRequested"):
+            return True
+        for _ in (
+            db.collection("preferences")
+            .where("status", "==", "pending")
+            .limit(1)
+            .stream()
+        ):
+            return True
+    except Exception as exc:
+        print(f"    WARNING: pending-work check failed ({exc}); running anyway.")
+        return True
+    return False
+
+
+def run_sweep(db, *, no_ai=False, max_cycle_length=4):
+    """Scheduled every few minutes. Does the cheap housekeeping (expiry,
+    scoring, listing sync) and only runs the full pipeline when something
+    needs it: a match just expired, a request is waiting, or a re-run was
+    requested. Idle sweeps therefore read almost nothing."""
+    owner = uuid.uuid4().hex
+    carried = _has_pending_work(db)
+    if not acquire_run_lock(db, owner):
+        return {"status": "skipped_locked", "matched_cycles": 0}
+    try:
+        freed = housekeeping(db)
+        if not freed and not carried:
+            return {"status": "idle", "matched_cycles": 0}
+        return _run_matching_once(
+            db, no_ai=no_ai, max_cycle_length=max_cycle_length,
+            skip_housekeeping=True,
+        )
+    finally:
+        release_run_lock(db, owner)
 
 
 def main():
