@@ -102,7 +102,7 @@ def seed(uid):
     for doc_id, d in users.items():
         db.collection("users").document(doc_id).set(
             {**d, "createdAt": firestore.SERVER_TIMESTAMP,
-             "lastSeen": firestore.SERVER_TIMESTAMP, "consentVersion": 1})
+             "lastSeen": firestore.SERVER_TIMESTAMP, "consentVersion": 2})
     for doc_id, d in listings.items():
         db.collection("listings").document(doc_id).set(
             {**d, "createdAt": firestore.SERVER_TIMESTAMP})

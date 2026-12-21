@@ -26,3 +26,46 @@ jobs:
 
       - name: Python tests
         run: python -m pytest tests --ignore=tests/rules -q
+
+  firestore-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Node test dependencies
+        run: npm ci
+
+      - name: Firestore security rules tests
+        run: npx --yes firebase-tools emulators:exec --project demo-swapcycle --only firestore "node --test tests/rules/firestore.rules.test.js"
+
+  flutter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: swapcycle_ui
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Flutter packages
+        run: flutter pub get
+
+      - name: Analyze Flutter app
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        run: flutter test

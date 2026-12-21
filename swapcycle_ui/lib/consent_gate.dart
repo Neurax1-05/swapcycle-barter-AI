@@ -5,7 +5,7 @@ import 'package:google_sign_in/google_sign_in.dart';
 
 /// Bump this number whenever the text below changes and everyone will be
 /// asked to agree again on their next login.
-const int kConsentVersion = 1;
+const int kConsentVersion = 2;
 
 /// Meetup safety guidance (checklist: "no payment/escrow in the app").
 const List<String> kSafetyTips = [
@@ -203,21 +203,29 @@ class _ConsentGateState extends State<ConsentGate> {
                 child: ListView(
                   padding: const EdgeInsets.all(20),
                   children: [
-                    _section('Your data', const [
-                      'SwapCycle stores your name, QIU email, your listings '
-                          'and preferences, ratings you give or receive, and '
-                          'the messages, photos and locations you send in '
-                          'chat.',
-                      'Chats are visible only to the two people in them. '
-                          'Other QIU students can see your name, listings '
-                          'and ratings.',
+                    _section('Your data & privacy (PDPA)', const [
+                      'SwapCycle stores your name, QIU email (used for '
+                          'authentication only), your listings and preferences, '
+                          'ratings you give or receive, and the messages, '
+                          'photos and locations you send in chat.',
+                      'Chats are visible only to the two people in them and '
+                          'are purged 30 days after a match is created. '
+                          'Completed reviews are retained to support campus '
+                          'trust. Other QIU students can see your name, '
+                          'listings and ratings.',
                       'Sharing your location in chat is optional and only '
                           'sends a one-time snapshot.',
+                      'You may request deletion of your profile, preferences '
+                          'and personal data by contacting the SwapCycle '
+                          'project administrator.',
                     ]),
                     _section('AI suggestions', const [
-                      'AI helps read your preference text and can explain '
-                          'why a match was chosen. These are suggestions, '
-                          'not guarantees.',
+                      'AI helps read your preference text, suggests optional '
+                          'value ranges, and can explain why a match was '
+                          'chosen. These are suggestions, not guarantees.',
+                      'Participants are anonymised (for example Member A, '
+                          'Member B) when generating match explanations; your '
+                          'name and email are not sent to the AI model.',
                       'The AI cannot create or change a match, and nothing '
                           'is final until everyone in the swap confirms.',
                       'An explanation may mention details you wrote in '

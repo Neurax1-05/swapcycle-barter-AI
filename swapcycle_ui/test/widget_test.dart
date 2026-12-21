@@ -1,30 +1,160 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:swapcycle_ui/main.dart';
+import 'package:swapcycle_ui/fairness_badge.dart';
+import 'package:swapcycle_ui/main.dart' show Listing, ListingFeedScreen;
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+  testWidgets('ListingFeedScreen displays core SwapCycle actions', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: ListingFeedScreen()));
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+    expect(find.text('Welcome to SwapCycle'), findsOneWidget);
+    expect(find.text('I Want Something'), findsOneWidget);
+    expect(find.text('Make a Listing'), findsOneWidget);
+    expect(find.text('Browse Available Items'), findsOneWidget);
+  });
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+  testWidgets('FairnessBadge shows balanced message for even 3-way cycle', (
+    WidgetTester tester,
+  ) async {
+    const listings = [
+      Listing(
+        id: 'l1',
+        owner: 'a',
+        item: 'Guitar',
+        category: 'guitar',
+        brand: 'Yamaha',
+        condition: 'good',
+        valueMin: 250,
+        valueMax: 350,
+      ),
+      Listing(
+        id: 'l2',
+        owner: 'b',
+        item: 'Camera',
+        category: 'camera',
+        brand: 'Canon',
+        condition: 'good',
+        valueMin: 260,
+        valueMax: 360,
+      ),
+      Listing(
+        id: 'l3',
+        owner: 'c',
+        item: 'Bicycle',
+        category: 'bicycle',
+        brand: 'Giant',
+        condition: 'good',
+        valueMin: 240,
+        valueMax: 340,
+      ),
+    ];
+    const exchanges = [
+      {'fromUser': 'b', 'toUser': 'a', 'listingId': 'l1'},
+      {'fromUser': 'c', 'toUser': 'b', 'listingId': 'l2'},
+      {'fromUser': 'a', 'toUser': 'c', 'listingId': 'l3'},
+    ];
+
+    await tester.pumpWidget(
+      wrap(
+        const FairnessBadge(
+          exchanges: exchanges,
+          listings: listings,
+          myUid: 'a',
+        ),
+      ),
+    );
+
+    expect(find.textContaining('Fair swap:'), findsOneWidget);
+    expect(find.byIcon(Icons.balance), findsOneWidget);
+  });
+
+  testWidgets('FairnessBadge warns when user receives far less value', (
+    WidgetTester tester,
+  ) async {
+    const listings = [
+      Listing(
+        id: 'l1',
+        owner: 'a',
+        item: 'Laptop',
+        category: 'electronics',
+        brand: 'Dell',
+        condition: 'good',
+        valueMin: 1000,
+        valueMax: 1000,
+      ),
+      Listing(
+        id: 'l2',
+        owner: 'b',
+        item: 'Textbook',
+        category: 'book',
+        brand: 'Pearson',
+        condition: 'good',
+        valueMin: 200,
+        valueMax: 200,
+      ),
+    ];
+    const exchanges = [
+      {'fromUser': 'b', 'toUser': 'a', 'listingId': 'l1'},
+      {'fromUser': 'a', 'toUser': 'b', 'listingId': 'l2'},
+    ];
+
+    await tester.pumpWidget(
+      wrap(
+        const FairnessBadge(
+          exchanges: exchanges,
+          listings: listings,
+          myUid: 'a',
+        ),
+      ),
+    );
+
+    expect(find.textContaining('Heads up: you get back only about 20%'),
+        findsOneWidget);
+    expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+  });
+
+  testWidgets('FairnessBadge hides itself when value estimates are missing', (
+    WidgetTester tester,
+  ) async {
+    const listings = [
+      Listing(
+        id: 'l1',
+        owner: 'a',
+        item: 'Guitar',
+        category: 'guitar',
+        brand: 'Yamaha',
+        condition: 'good',
+      ),
+      Listing(
+        id: 'l2',
+        owner: 'b',
+        item: 'Camera',
+        category: 'camera',
+        brand: 'Canon',
+        condition: 'good',
+      ),
+    ];
+    const exchanges = [
+      {'fromUser': 'b', 'toUser': 'a', 'listingId': 'l1'},
+      {'fromUser': 'a', 'toUser': 'b', 'listingId': 'l2'},
+    ];
+
+    await tester.pumpWidget(
+      wrap(
+        const FairnessBadge(
+          exchanges: exchanges,
+          listings: listings,
+          myUid: 'a',
+        ),
+      ),
+    );
+
+    expect(find.byType(Text), findsNothing);
+    expect(find.byType(Icon), findsNothing);
   });
 }

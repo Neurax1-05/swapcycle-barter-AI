@@ -1,10 +1,14 @@
 # Change log (FYP1 feedback: "algorithm not scalable, many flaws")
 
-Python tests: 213 passing (was 151). New test files:
-`test_enumeration.py`, `test_candidate_index.py`, `test_atomic_claim.py`,
-`test_normalize_concurrency.py`, `test_calibrate_weights.py`,
-`test_functions_in_sync.py`. The Firestore rules tests were extended
-(`tests/rules/firestore.rules.test.js`) but **not run** (no emulator available).
+Latest verified checks (2026-12-21):
+- Python tests: **417 passed, 1 skipped** (`python -m pytest tests --ignore=tests/rules -q`; 610 deprecation warnings from Python 3.10 / PuLP 4.0 APIs).
+- `functions/` sync: **in sync** (`python sync_functions.py --check`).
+- Firestore rules tests: **87 passed, 0 failed** across 10 suites (`tests/rules/firestore.rules.test.js` via Firestore Emulator).
+- Flutter tests: **13 passed, 0 failed** (`fairness_test.dart`: 9 passed, `widget_test.dart`: 4 passed); `flutter analyze`: **0 issues found**.
+
+New test files since FYP1: `test_enumeration.py`, `test_candidate_index.py`,
+`test_atomic_claim.py`, `test_normalize_concurrency.py`,
+`test_calibrate_weights.py`, `test_functions_in_sync.py`.
 
 ## Expected-value matching + reliability score (fixes 4 and 5)
 - `cycle_arbitration.py`: `cycle_value = sum(w) * P - 0.1 * L * (1 - P)`,
