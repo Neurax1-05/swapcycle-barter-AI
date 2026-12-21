@@ -389,6 +389,43 @@ def fetch_scores(db, uids, now=None, cfg=DEFAULT_RELIABILITY, persist=True):
     return scores
 
 
+def _adjust_delta(doc, kind, delta, uid, cycle_members, now):
+    """Anti-farming and escalation, applied to one user's score change.
+
+    completed: credit halves per earlier swap with the same partner (worst
+      partner in the cycle counts), and total credit per rolling week is
+      capped. Mutates `doc` (partnerSwaps, weekStart, weekGain, ghostStreak).
+    ghost: penalty escalates 3, 6, 12 with consecutive ghosts; any completed
+      swap resets the streak.
+    """
+    if kind == "completed":
+        partners = doc.get("partnerSwaps")
+        partners = dict(partners) if isinstance(partners, dict) else {}
+        others = [m for m in cycle_members if m != uid]
+        repeats = max((int(partners.get(m, 0)) for m in others), default=0)
+        gain = partner_credit(delta, repeats)
+        start = _as_aware(doc.get("weekStart"))
+        if start is None or (now - start).total_seconds() >= 7 * 86400:
+            start, week_gain = now, 0.0
+        else:
+            week_gain = float(doc.get("weekGain", 0.0))
+        gain = cap_weekly_gain(gain, week_gain)
+        for m in others:
+            partners[m] = int(partners.get(m, 0)) + 1
+        doc.update(
+            partnerSwaps=partners,
+            weekStart=start,
+            weekGain=week_gain + gain,
+            ghostStreak=0,
+        )
+        return gain
+    if kind == "ghost":
+        streak = int(doc.get("ghostStreak", 0)) + 1
+        doc["ghostStreak"] = streak
+        return streak_ghost_penalty(streak, base_penalty=delta)
+    return delta
+
+
 def _apply_txn(transaction, db, match_ref, now, cfg):
     """Reads first, then writes (Firestore transaction rule)."""
     snap = match_ref.get(transaction=transaction)
@@ -399,6 +436,7 @@ def _apply_txn(transaction, db, match_ref, now, cfg):
         return None  # already scored, or a pre-reliability match
 
     events = outcome_events(match, cfg)
+    cycle_members = list(match.get("cycle") or [])
     refs = {u: db.collection(RELIABILITY).document(u) for u, _, _ in events}
     current = {
         u: ref.get(transaction=transaction) for u, ref in refs.items()
@@ -412,6 +450,7 @@ def _apply_txn(transaction, db, match_ref, now, cfg):
         # Credit passive recovery up to now first, so it is not counted
         # again on top of this event later.
         score, last = weekly_accrual(score, last, now, cfg)
+        delta = _adjust_delta(doc, kind, delta, uid, cycle_members, now)
         score = clamp_score(score + delta, cfg)
         doc.update({"score": score, "lastWeeklyAt": last, "updatedAt": now})
         counter = _COUNTER[kind]

@@ -74,7 +74,8 @@ def test_a_score_read_failure_falls_back_to_plain_weights(monkeypatch, wired, sp
         raise RuntimeError("firestore down")
     monkeypatch.setattr(bridge, "fetch_scores", boom)
     run_main(monkeypatch, "--no-ai")
-    assert spy["node_p"] is None and spy["cycle_ok"] is None
+    # reliability falls back to plain weights; only the value gate remains
+    assert spy["node_p"] is None
     assert len(wired.collections["matches"]) == 1
 
 

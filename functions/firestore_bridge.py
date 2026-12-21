@@ -44,6 +44,11 @@ from incremental_graph import (
     save_cache,
 )
 from listing_value import fill_missing_values
+from fairness import (
+    imbalance_penalty,
+    trusted_cycle_fairness,
+    value_gate_ok,
+)
 from urgency import (
     apply_urgency,
     effective_levels,
@@ -2003,6 +2008,11 @@ def save_matches(
 
             "status": "pending",
 
+            # Per-link handover: a link counts only when the giver taps
+            # "handed over" AND the receiver taps "received".
+            "requireMutual": True,
+            "handovers": {},
+
             # Who may review whom: each member and their two neighbours in
             # the cycle (read by firestore.rules; clients cannot edit it).
             "reviewPairs": review_pairs(cycle),
@@ -2613,6 +2623,36 @@ def purge_old_chats(db, now=None):
     return deleted
 
 
+
+def make_value_guards(graph, listings):
+    """Return (imbalance_fn, gate_ok) built from AI-clamped trusted values.
+
+    Declared values are clamped to 1.5x the AI estimate, lopsided cycles pay
+    an imbalance cost, and cycles worse than 3x are blocked. Unknown value is
+    a small penalty, not a block."""
+    by_id = {str(l.get("id", "")): l for l in listings}
+
+    def exchanges(cycle):
+        out = []
+        for i, buyer in enumerate(cycle):
+            seller = cycle[(i + 1) % len(cycle)]
+            data = graph.get_edge_data(buyer, seller) or {}
+            out.append({
+                "fromUser": buyer,
+                "toUser": seller,
+                "listingId": str(data.get("listingId", "")),
+            })
+        return out
+
+    def imbalance_fn(cycle):
+        return imbalance_penalty(trusted_cycle_fairness(exchanges(cycle), by_id))
+
+    def gate_ok(cycle):
+        return value_gate_ok(exchanges(cycle), by_id)
+
+    return imbalance_fn, gate_ok
+
+
 def housekeeping(db):
     """Run before every matching pass. Never blocks matching."""
 
@@ -2898,6 +2938,11 @@ def _run_matching_once(
                 f"    WARNING: reliability scores unavailable ({exc}); "
                 "using plain weights."
             )
+    imbalance_fn, value_gate = make_value_guards(graph, listings)
+    base_ok = cycle_ok
+    cycle_ok = (lambda c: value_gate(c)) if base_ok is None else (
+        lambda c: base_ok(c) and value_gate(c)
+    )
     try:
         forbidden = fetch_forbidden_cycles(db)
     except Exception as exc:  # never block matching; degrade to old behaviour
@@ -2919,6 +2964,7 @@ def _run_matching_once(
         length_penalty=DEFAULT_RELIABILITY.length_penalty,
         cycle_ok=cycle_ok,
         forbidden=forbidden,
+        imbalance_fn=imbalance_fn,
     )
 
     if explain_known_items is not None and matched_cycles:

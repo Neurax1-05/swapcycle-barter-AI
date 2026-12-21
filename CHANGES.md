@@ -10,6 +10,20 @@ New test files since FYP1: `test_enumeration.py`, `test_candidate_index.py`,
 `test_atomic_claim.py`, `test_normalize_concurrency.py`,
 `test_calibrate_weights.py`, `test_functions_in_sync.py`.
 
+## Wired into the live pipeline (2026-12-21, after stress-test review)
+- `firestore_bridge.make_value_guards`: matching now uses AI-clamped trusted
+  values (1.5x), subtracts an imbalance cost (`imbalance_fn`) and hard-blocks
+  cycles worse than 3x (`value_gate_ok` joined to `cycle_ok`). Unknown value
+  is a warning, not a block.
+- New matches carry `requireMutual: true` and `handovers: {}`, so the
+  per-link handover and dispute rules actually apply.
+- `reliability._adjust_delta` (used in `_apply_txn`): repeat-partner credit
+  halving, weekly credit cap, escalating ghost penalty (3, 6, 12).
+- Tests: `tests/test_pipeline_wiring_p0.py`.
+- STILL NOT wired: Beta score, ring detection, `repair_cycle` / "are you in?"
+  window (`confirm_window_hours`), write throttles, App Check. The Firestore
+  rules and Flutter tests were not run in this review.
+
 ## Expected-value matching + reliability score (fixes 4 and 5)
 - `cycle_arbitration.py`: `cycle_value = sum(w) * P - 0.1 * L * (1 - P)`,
   P = product of (1 - p_i). Used as the ILP objective and the greedy sort key
