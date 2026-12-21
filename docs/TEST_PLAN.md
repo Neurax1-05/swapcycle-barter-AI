@@ -21,8 +21,9 @@ SwapCycle is tested across five layers:
 | Layer | Command | Result | Notes |
 |---|---|---|---|
 | `functions/` sync check | `python sync_functions.py --check` | **PASS** (`functions/ is in sync.`) | Prevents stale Cloud Function deployments |
-| Python unit & integration suite | `python -m pytest tests --ignore=tests/rules -q` | **417 passed, 1 skipped, 0 failed** (10.19 s) | 610 warnings (Python 3.10 `google.api_core` FutureWarning + PuLP 4.0 deprecations) |
-| Firestore security rules | `firebase emulators:exec --only firestore "node --test tests/rules/firestore.rules.test.js"` | **87 passed, 0 failed** (10 suites, 7.89 s) | Run via local emulator on port `8089` (default `8080` was occupied) |
+| Python unit & integration suite | `python -m pytest tests --ignore=tests/rules -q` | **435 passed, 1 skipped, 0 failed** (22.79 s) | Includes 18 new P0–P2 adversarial regression tests (`tests/test_adversarial_fixes.py`); 618 warnings (Python 3.10 / PuLP deprecation) |
+| Firestore security rules | `firebase emulators:exec --only firestore "node --test tests/rules/firestore.rules.test.js"` | **90 passed, 0 failed** (10 suites, 15.61 s) | Includes mutual handover, dispute freeze & QIU Admin impersonation rules (port `8089`) |
+| Adversarial benchmark | `python experiments/adversarial_benchmark.py` | **7 / 7 PASS** | Outputs `results/adversarial_benchmark.csv` (before vs after across 7 attacks) |
 | Flutter fairness parity | `flutter test test/fairness_test.dart` | **9 passed, 0 failed** | Matches `tests/fairness_vectors.json` (`1e-9` tolerance) |
 | Flutter widget tests | `flutter test test/widget_test.dart` | **4 passed, 0 failed** | Tests `ListingFeedScreen` and `FairnessBadge` states (replaces broken `MyApp` counter template) |
 | Flutter static analysis | `flutter analyze` | **0 issues found** | Clean across `swapcycle_ui/` |

@@ -11,6 +11,7 @@ kept in this folder by `python sync_functions.py`, because `firebase deploy`
 only uploads the functions/ folder.
 """
 
+import os
 import traceback
 
 import firebase_admin
@@ -105,6 +106,13 @@ _RUN_OPTIONS = dict(
 )
 
 
+# Set SWAP_MATCH_ON_WRITE=false in production to prevent write-amplification
+# cost abuse (P2.8): matching then runs strictly on the 5-minute schedule.
+MATCH_ON_WRITE = os.getenv("SWAP_MATCH_ON_WRITE", "true").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+
+
 def _run_matching(reason: str, sweep: bool = False) -> None:
     print(f"{reason}: running matching pipeline")
     try:
@@ -135,6 +143,8 @@ def _run_matching(reason: str, sweep: bool = False) -> None:
 def run_matching_on_preference_create(
     event: firestore_fn.Event[firestore_fn.DocumentSnapshot | None],
 ) -> None:
+    if not MATCH_ON_WRITE:
+        return
     _run_matching(f"New preference {event.params.get('prefId')}")
 
 
@@ -144,6 +154,8 @@ def run_matching_on_preference_create(
 def run_matching_on_listing_create(
     event: firestore_fn.Event[firestore_fn.DocumentSnapshot | None],
 ) -> None:
+    if not MATCH_ON_WRITE:
+        return
     _run_matching(f"New listing {event.params.get('listingId')}")
 
 

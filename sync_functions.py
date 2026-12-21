@@ -29,6 +29,7 @@ FILES = [
     "incremental_graph.py",
     "listing_value.py",
     "fairness.py",
+    "handover_qr.py",
 ]
 
 

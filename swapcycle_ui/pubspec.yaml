@@ -42,6 +42,8 @@ dependencies:
   url_launcher: ^6.3.2
   flutter_map: ^7.0.2
   latlong2: ^0.9.1
+  qr_flutter: ^4.1.0
+  mobile_scanner: ^7.5.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

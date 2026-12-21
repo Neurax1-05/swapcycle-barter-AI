@@ -109,10 +109,86 @@ BROAD_CATEGORIES = {
     "general",
 }
 
+# Accessory / junk qualifiers (P1.6). A listing carrying one of these words
+# does NOT satisfy a want for the main product unless the buyer explicitly
+# asked for that word.
+ACCESSORY_STOPLIST = {
+    "pick", "picks", "case", "strap", "box", "charger", "cable", "cover",
+    "sleeve", "manual", "parts", "broken", "damaged", "empty", "stand",
+    "bag", "capo", "pouch",
+}
+JUNK_TITLE_WORDS = {
+    "lint", "junk", "trash", "dirt", "dust", "rubbish", "garbage",
+    "nothing", "asdf", "qwerty", "idk", "placeholder", "n/a",
+}
+STUFFED_TITLE_MAX_CHARS = 55
+STUFFED_TITLE_MAX_TOKENS = 6
+
 # A pending match nobody finishes confirming is released after this long.
 MATCH_TTL_HOURS = float(os.getenv("MATCH_TTL_HOURS", "72"))
 # A confirmed trade nobody finishes (no receipts) is released after this long.
 CONFIRMED_TTL_DAYS = float(os.getenv("CONFIRMED_TTL_DAYS", "14"))
+
+
+def listing_snapshot(listing):
+    """Immutable snapshot of trade-critical listing fields (P0.3)."""
+    return {
+        "item": str(listing.get("item", "") or "").strip(),
+        "category": str(listing.get("category", "") or "").strip().lower(),
+        "brand": str(listing.get("brand", "") or "").strip(),
+        "condition": str(listing.get("condition", "") or "").strip().lower(),
+        "valueMin": listing.get("valueMin"),
+        "valueMax": listing.get("valueMax"),
+        "valueSource": str(listing.get("valueSource", "") or "").strip().lower(),
+    }
+
+
+def listing_hash(listing):
+    """SHA-256 hash of a listing's canonical snapshot (P0.3)."""
+    import hashlib as _hashlib
+    import json as _json
+
+    payload = _json.dumps(listing_snapshot(listing), sort_keys=True, separators=(",", ":"))
+    return _hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def is_accessory_mismatch(preference, listing):
+    """True if listing is an accessory/broken/empty item the buyer did not ask for."""
+    listing_words = _tokens(listing.get("item", ""))
+    bad = listing_words & ACCESSORY_STOPLIST
+    if not bad:
+        return False
+    want_text = " ".join([
+        str(preference.get("desired_item", "") or ""),
+        " ".join(str(k) for k in (preference.get("keywords") or [])),
+    ])
+    want_words = _tokens(want_text)
+    return not bool(bad & want_words)
+
+
+def is_stuffed_title(listing):
+    """Heuristic detector for keyword-stuffed multi-product titles."""
+    raw = str(listing.get("item", "") or "").strip()
+    if len(raw) > STUFFED_TITLE_MAX_CHARS:
+        return True
+    return len(_tokens(raw)) > STUFFED_TITLE_MAX_TOKENS
+
+
+def validate_canonical_listing(listing, expected_category=None, require_photo=False):
+    """Check canonical listing constraints (P1.6). Returns (ok, reason)."""
+    title = str(listing.get("item", "") or "").strip()
+    if not title:
+        return False, "Listing title is required."
+    if is_stuffed_title(listing):
+        return False, "Listing title is too long or lists multiple products (one product per listing)."
+    cat = str(listing.get("category", "") or "").strip().lower()
+    if expected_category and cat and cat != str(expected_category).strip().lower():
+        return False, f"Category '{cat}' does not match detected category '{expected_category}'."
+    if require_photo:
+        photos = listing.get("photoUrls") or []
+        if not isinstance(photos, list) or not any(isinstance(p, str) and p.startswith("https://") for p in photos):
+            return False, "At least one HTTPS photo is required."
+    return True, ""
 
 
 def _tokens(text):
@@ -262,7 +338,17 @@ def compute_edge_weight(
             ):
                 exact_item_match = True
 
-    if exact_item_match:
+    # P1.6 anti-spoofing guards: accessories, junk words, and keyword-stuffed
+    # titles cannot claim exact-item, category, or keyword credit.
+    accessory_blocked = is_accessory_mismatch(preference, listing)
+    stuffed = is_stuffed_title(listing)
+    title_words = _tokens(listing_item)
+    junk_blocked = bool(title_words) and title_words <= JUNK_TITLE_WORDS
+    blocked = accessory_blocked or stuffed or junk_blocked
+    # Keywords must match the item/brand text itself, never just the category dropdown.
+    keyword_text = f"{listing_item} {listing_brand}".strip().lower()
+
+    if exact_item_match and not blocked:
 
         # Strong exact-item match.
         weight += w.exact_item
@@ -276,6 +362,7 @@ def compute_edge_weight(
         and listing_category
         == preference_category
         and not broad
+        and not blocked
     ):
 
         weight += w.category
@@ -293,21 +380,22 @@ def compute_edge_weight(
 
         matched_keyword = False
 
-        for keyword in keywords:
+        if not blocked:
+            for keyword in keywords:
 
-            keyword = str(
-                keyword
-            ).strip().lower()
+                keyword = str(
+                    keyword
+                ).strip().lower()
 
-            if (
-                keyword
-                and phrase_in_text(
-                    keyword,
-                    item_text,
-                )
-            ):
-                matched_keyword = True
-                break
+                if (
+                    keyword
+                    and phrase_in_text(
+                        keyword,
+                        keyword_text,
+                    )
+                ):
+                    matched_keyword = True
+                    break
 
         if matched_keyword:
 
@@ -1588,23 +1676,30 @@ def _claim_txn(transaction, db, match_ref, match_data, cycle):
         ) in OPEN_MATCH_STATUSES:
             return "locked"
 
-    # Listings must still be active, and are flipped to 'in_trade' in the SAME
-    # transaction, so an owner cannot edit or delete a matched item in the gap
-    # before the next housekeeping pass.
-    listing_refs = [
-        db.collection("listings").document(str(i))
-        for i in (match_data.get("listingIds") or [])
-        if i
-    ]
+    # Listings must still be active, and (P0.3) unchanged since matching when
+    # `listingHashes` is supplied. Flip to 'in_trade' and store an immutable
+    # snapshot in the SAME transaction to prevent bait-and-switch edits.
+    expected_hashes = match_data.get("listingHashes") or {}
+    listing_ids = [str(i) for i in (match_data.get("listingIds") or []) if i]
+    listing_refs = [db.collection("listings").document(i) for i in listing_ids]
     listing_snaps = [ref.get(transaction=transaction) for ref in listing_refs]
-    for snap in listing_snaps:
-        if (
-            not snap.exists
-            or (snap.to_dict() or {}).get("status", "active") != "active"
-        ):
+    snapshots = {}
+    for lid, snap in zip(listing_ids, listing_snaps):
+        data = (snap.to_dict() or {}) if snap.exists else {}
+        if not snap.exists or data.get("status", "active") != "active":
             return "stale"
+        exp_h = expected_hashes.get(lid)
+        if exp_h and listing_hash(data) != exp_h:
+            return "stale"
+        snapshots[lid] = listing_snapshot(data)
 
-    transaction.set(match_ref, match_data)
+    payload = dict(match_data)
+    if snapshots and "listingSnapshots" not in payload:
+        payload["listingSnapshots"] = snapshots
+    if snapshots and "listingHashes" not in payload:
+        payload["listingHashes"] = {lid: listing_hash(s) for lid, s in snapshots.items()}
+
+    transaction.set(match_ref, payload)
     for ref in listing_refs:
         transaction.update(ref, {"status": "in_trade"})
     for ref in lock_refs:
@@ -1619,9 +1714,19 @@ def claim_and_write_match(db, match_ref, match_data, cycle):
     """Returns "saved", "exists", "locked" or "stale" (a listing in the
     cycle was deleted or is no longer active)."""
     transaction = db.transaction()
-    return firestore.transactional(_claim_txn)(
+    result = firestore.transactional(_claim_txn)(
         transaction, db, match_ref, match_data, cycle
     )
+    if result == "saved" and match_data.get("exchanges"):
+        try:
+            import handover_qr
+
+            handover_qr.write_handover_codes_for_match(
+                db, match_ref.id, match_data["exchanges"]
+            )
+        except Exception as exc:
+            print(f"    WARNING: could not write handover QR codes for {match_ref.id}: {exc}")
+    return result
 
 
 def _run_lock_ref(db):

@@ -118,7 +118,7 @@ void main() {
     expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
   });
 
-  testWidgets('FairnessBadge hides itself when value estimates are missing', (
+  testWidgets('FairnessBadge warns when value estimates are missing', (
     WidgetTester tester,
   ) async {
     const listings = [
@@ -154,7 +154,7 @@ void main() {
       ),
     );
 
-    expect(find.byType(Text), findsNothing);
-    expect(find.byType(Icon), findsNothing);
+    expect(find.textContaining('Value estimate missing'), findsOneWidget);
+    expect(find.byIcon(Icons.help_outline), findsOneWidget);
   });
 }

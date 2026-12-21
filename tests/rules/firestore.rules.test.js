@@ -354,6 +354,67 @@ describe('matches', () => {
     await seedMatch({ status: 'declined' });
     await assertFails(updateDoc(doc(qiu('alice'), MATCH), { status: 'pending' }));
   });
+
+  test('mutual handover blocks completion until both handovers and receipts exist', async () => {
+    await seedMatch({
+      status: 'confirmed',
+      requireMutual: true,
+      handovers: { alice: true, bob: true },
+      receipts: { alice: true, bob: true },
+    });
+    // Carol has received but not handed over -> completion must fail
+    await assertFails(updateDoc(doc(qiu('carol'), MATCH), {
+      'receipts.carol': true, status: 'completed',
+    }));
+    // Carol records handover + receipt -> succeeds!
+    await assertSucceeds(updateDoc(doc(qiu('carol'), MATCH), {
+      'handovers.carol': true, 'receipts.carol': true, status: 'completed',
+    }));
+  });
+
+  test('victim can report missed handover and freeze match as disputed', async () => {
+    await seedMatch({ status: 'confirmed', confirmations: { alice: true, bob: true, carol: true } });
+    await assertSucceeds(updateDoc(doc(qiu('alice'), MATCH), {
+      status: 'disputed',
+      'disputes.alice': { accusedUid: 'carol', reason: 'not_received' },
+    }));
+    // Disputed match is frozen
+    await assertFails(updateDoc(doc(qiu('carol'), MATCH), { status: 'completed' }));
+  });
+
+  test('obvious QIU Admin impersonation in displayName is rejected', async () => {
+    await assertFails(setDoc(doc(qiu('mallory'), 'users/mallory'), { displayName: 'QIU Admin' }));
+    await assertFails(setDoc(doc(qiu('mallory'), 'users/mallory'), { displayName: 'SwapCycle Admin' }));
+    await assertSucceeds(setDoc(doc(qiu('alice'), 'users/alice'), { displayName: 'Alice Tan' }));
+  });
+
+  test('only the giver can read their private handover QR code', async () => {
+    await seedMatch({ status: 'confirmed', confirmations: { alice: true, bob: true, carol: true } });
+    await seed((db) => setDoc(doc(db, 'matches/m1/handoverCodes/alice'), {
+      v: 1, matchId: 'm1', giverUid: 'alice', receiverUid: 'bob', listingId: 'la', nonce: 'secret123',
+    }));
+    await assertSucceeds(getDoc(doc(qiu('alice'), 'matches/m1/handoverCodes/alice')));
+    // Receiver (bob) and outsider (dave) MUST be denied reading alice's secret code
+    await assertFails(getDoc(doc(qiu('bob'), 'matches/m1/handoverCodes/alice')));
+    await assertFails(getDoc(doc(qiu('dave'), 'matches/m1/handoverCodes/alice')));
+    // Clients can never forge or overwrite handover codes
+    await assertFails(setDoc(doc(qiu('alice'), 'matches/m1/handoverCodes/alice'), { nonce: 'forged' }));
+  });
+
+  test('receiver can submit handoverProof only when confirmed and only for themselves', async () => {
+    await seedMatch({ status: 'pending' });
+    await assertFails(updateDoc(doc(qiu('bob'), MATCH), {
+      'handoverProofs.bob': { method: 'qr', proof: 'abc' },
+    }));
+    await seedMatch({ status: 'confirmed', confirmations: { alice: true, bob: true, carol: true } });
+    await assertSucceeds(updateDoc(doc(qiu('bob'), MATCH), {
+      'receipts.bob': true,
+      'handoverProofs.bob': { method: 'qr', proof: 'abc' },
+    }));
+    await assertFails(updateDoc(doc(qiu('bob'), MATCH), {
+      'handoverProofs.alice': { method: 'qr', proof: 'spoof' },
+    }));
+  });
 });
 
 // ---------------------------------------------------------------------------

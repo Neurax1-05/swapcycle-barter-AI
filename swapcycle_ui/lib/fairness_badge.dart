@@ -24,7 +24,26 @@ class FairnessBadge extends StatelessWidget {
       for (final l in listings) l.id: l.valueMap(),
     };
     final ratios = userRatios(exchanges, byId);
-    if (ratios == null) return const SizedBox.shrink();
+    // P0.2: missing/unknown values trigger an explicit warning instead of
+    // silently disappearing (stops declaring 0-0 to hide the badge).
+    if (ratios == null) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 6),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.help_outline, size: 18, color: Colors.orange),
+            SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                'Value estimate missing for one or more items. Verify value '
+                'and condition before confirming.',
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     final fairness = ratios.values.reduce((a, b) => a < b ? a : b);
     final balanced = isBalanced(fairness);

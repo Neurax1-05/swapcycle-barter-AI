@@ -123,12 +123,15 @@ def enumerate_cycles_capped(G, max_len=4, max_cycles=None):
     nx.simple_cycles(length_bound=...), which spends most of its time
     exploring paths that cannot close within the bound.
     """
-    order = {u: i for i, u in enumerate(G.nodes())}
-    succ = {u: [v for v in G.successors(u) if v != u] for u in G.nodes()}
+    order = {u: i for i, u in enumerate(sorted(G.nodes(), key=str))}
+    succ = {
+        u: sorted((v for v in G.successors(u) if v != u), key=str)
+        for u in sorted(G.nodes(), key=str)
+    }
     succ_set = {u: set(vs) for u, vs in succ.items()}
     out = []
 
-    for root in G.nodes():
+    for root in sorted(G.nodes(), key=str):
         r = order[root]
         path = [root]
         on_path = {root}
@@ -200,8 +203,8 @@ def prune_graph(G, max_out_degree):
         return G
     base = trim_to_sccs(G)
     H = nx.DiGraph()
-    H.add_nodes_from(G.nodes(data=True))
-    for u in base.nodes():
+    H.add_nodes_from(sorted(G.nodes(data=True), key=lambda x: str(x[0])))
+    for u in sorted(base.nodes(), key=str):
         edges = sorted(
             base.out_edges(u, data=True),
             key=lambda e: (-e[2].get("weight", 0.0), edge_tiebreak(u, e[1])),
@@ -228,32 +231,81 @@ def _rank_key(G, cycle, value=None):
 # Selection
 # ------------------------------------------------------------------
 
-def _ilp_pack(G, pool, value_fn=None):
+def _ilp_pack(G, pool, value_fn=None, solver_info=None):
     """Exact max-value set packing over an already-enumerated pool, or None
     if PuLP is missing / the pool is too large / the solver fails.
-    value_fn(cycle) defaults to cycle_weight(G, cycle)."""
+    value_fn(cycle) defaults to cycle_weight(G, cycle).
+    If solver_info dict is provided, records solver_status and obj_value."""
     if value_fn is None:
         value_fn = lambda c: cycle_weight(G, c)
     if not pool or len(pool) > ILP_MAX_POOL:
+        if solver_info is not None:
+            solver_info["solver_status"] = "skipped_pool_size" if pool else "empty"
         return None
     try:
         import pulp
     except ImportError:
+        if solver_info is not None:
+            solver_info["solver_status"] = "pulp_missing"
         return None
     try:
+        # Sort pool canonically for deterministic variable ordering.
+        ordered = sorted(pool, key=lambda c: tuple(str(u) for u in c))
         prob = pulp.LpProblem("CYCLE_PACK", pulp.LpMaximize)
-        x = [pulp.LpVariable(f"x_{i}", cat="Binary") for i in range(len(pool))]
-        prob += pulp.lpSum(value_fn(c) * x[i] for i, c in enumerate(pool))
+        x = [pulp.LpVariable(f"x_{i}", cat="Binary") for i in range(len(ordered))]
+        prob += pulp.lpSum(value_fn(c) * x[i] for i, c in enumerate(ordered))
         by_node = defaultdict(list)
-        for i, c in enumerate(pool):
+        for i, c in enumerate(ordered):
             for u in c:
                 by_node[u].append(i)
-        for ids in by_node.values():
-            prob += pulp.lpSum(x[i] for i in ids) <= 1
-        prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=10))
-        return [pool[i] for i in range(len(pool)) if (x[i].value() or 0) > 0.5]
-    except Exception:
+        for u in sorted(by_node.keys(), key=str):
+            prob += pulp.lpSum(x[i] for i in by_node[u]) <= 1
+        status_code = prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=10))
+        chosen = [ordered[i] for i in range(len(ordered)) if (x[i].value() or 0) > 0.5]
+        if solver_info is not None:
+            solver_info["solver_status"] = pulp.LpStatus.get(status_code, str(status_code))
+            solver_info["objective_value"] = round(sum(value_fn(c) for c in chosen), 6)
+        return chosen
+    except Exception as exc:
+        if solver_info is not None:
+            solver_info["solver_status"] = f"error:{exc}"
         return None
+
+
+def repair_cycle(G, dropped_user, cycle, available_users, cycle_ok=None, value_fn=None):
+    """Attempt one-member cycle repair (P1.5 anti-ghosting).
+
+    When `dropped_user` leaves a pending cycle during the confirmation window,
+    look for a replacement `r` in `available_users` who keeps both directed
+    edges valid: prev -> r -> next. Returns the highest-value repaired cycle,
+    or None if no valid single-member substitution exists."""
+    cycle = list(cycle)
+    if dropped_user not in cycle or len(cycle) < 2:
+        return None
+    idx = cycle.index(dropped_user)
+    prev_u = cycle[(idx - 1) % len(cycle)]
+    next_u = cycle[(idx + 1) % len(cycle)]
+    in_cycle = set(cycle)
+    if value_fn is None:
+        value_fn = lambda c: cycle_weight(G, c)
+
+    best = None
+    best_key = None
+    for cand in sorted(available_users, key=str):
+        if cand in in_cycle or cand not in G:
+            continue
+        if not (G.has_edge(prev_u, cand) and G.has_edge(cand, next_u)):
+            continue
+        repaired = list(cycle)
+        repaired[idx] = cand
+        if cycle_ok is not None and not cycle_ok(repaired):
+            continue
+        val = value_fn(repaired)
+        key = _rank_key(G, repaired, val)
+        if best_key is None or key < best_key:
+            best = repaired
+            best_key = key
+    return best
 
 
 def select_cycles(
@@ -273,6 +325,7 @@ def select_cycles(
     length_penalty=0.10,
     cycle_ok=None,
     forbidden=None,
+    imbalance_fn=None,
 ):
     """
     Bounded Greedy Cycle Cover with optional AI arbitration.
@@ -333,20 +386,26 @@ def select_cycles(
     use_ev = bool(node_p) or default_p > 0.0
 
     def value(c):
-        if use_ev:
-            return cycle_value(G, c, node_p, default_p, length_penalty)
-        return cycle_weight(G, c)
+        base = (
+            cycle_value(G, c, node_p, default_p, length_penalty)
+            if use_ev
+            else cycle_weight(G, c)
+        )
+        if imbalance_fn is not None:
+            base -= float(imbalance_fn(c))
+        return base
 
     if cycle_ok is not None:
         pool = [c for c in pool if cycle_ok(c)]
-    if use_ev:
+    if use_ev or imbalance_fn is not None:
         pool = [c for c in pool if value(c) > 1e-9]
 
     remaining = set(G.nodes())
 
     # "auto" = exact packing when no AI arbiter is in play, greedy otherwise.
     if solver in ("ilp", "auto") and arbiter is None:
-        packed = _ilp_pack(G, pool, value)
+        solver_info = {}
+        packed = _ilp_pack(G, pool, value, solver_info=solver_info)
         if packed is not None:
             # CBC stops at its time limit with its best incumbent, which is
             # not guaranteed to beat greedy; never return something worse.
@@ -355,16 +414,32 @@ def select_cycles(
                 max_out_degree=max_out_degree, max_cycles=max_cycles,
                 node_p=node_p, default_p=default_p,
                 length_penalty=length_penalty, cycle_ok=cycle_ok,
-                forbidden=forbidden,
+                forbidden=forbidden, imbalance_fn=imbalance_fn,
             )
-            if sum(value(c) for c in greedy) > sum(
-                value(c) for c in packed
-            ) + 1e-9:
+            ilp_val = sum(value(c) for c in packed)
+            greedy_val = sum(value(c) for c in greedy)
+            greedy_fallback = False
+            if greedy_val > ilp_val + 1e-9:
                 packed = greedy
+                greedy_fallback = True
+            if stats is not None:
+                stats.update(
+                    ilp_used=not greedy_fallback,
+                    greedy_fallback=greedy_fallback,
+                    solver_status=solver_info.get("solver_status", "unknown"),
+                    objective_value=round(max(ilp_val, greedy_val), 6),
+                    greedy_value=round(greedy_val, 6),
+                )
             packed.sort(key=lambda c: _rank_key(G, c, value(c)))
             for c in packed:
                 remaining -= set(c)
             return packed, remaining, decisions
+        if stats is not None:
+            stats.update(
+                ilp_used=False,
+                greedy_fallback=True,
+                solver_status=solver_info.get("solver_status", "fallback"),
+            )
         log("    ILP unavailable or pool too large; using greedy.")
 
     ranked = sorted(pool, key=lambda c: _rank_key(G, c, value(c)))

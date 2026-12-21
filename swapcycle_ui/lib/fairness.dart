@@ -9,6 +9,7 @@
 // never invented.
 
 const double kBalancedAt = 0.7;
+const double kValueClampRatio = 1.5;
 
 double? listingValue(Map<String, dynamic>? listing) {
   if (listing == null) return null;
@@ -17,6 +18,36 @@ double? listingValue(Map<String, dynamic>? listing) {
   if (lo is! num || hi is! num) return null;
   if (lo < 0 || hi < lo) return null;
   return (lo + hi) / 2.0;
+}
+
+/// Anti-fraud listing value (mirrors fairness.py `trusted_listing_value`).
+/// Uses AI baseline if present and clamps user-declared value to
+/// [aiMid / clampRatio, aiMid * clampRatio]. Zero/invalid values return null.
+double? trustedListingValue(
+  Map<String, dynamic>? listing, {
+  double clampRatio = kValueClampRatio,
+}) {
+  if (listing == null) return null;
+  double? declared = listingValue(listing);
+  if (declared != null && declared <= 0) declared = null;
+  double? aiMid;
+  if (listing['aiValueMin'] != null && listing['aiValueMax'] != null) {
+    aiMid = listingValue({
+      'valueMin': listing['aiValueMin'],
+      'valueMax': listing['aiValueMax'],
+    });
+  } else if (listing['valueSource'] == 'ai') {
+    aiMid = listingValue(listing);
+  }
+  if (aiMid != null && aiMid <= 0) aiMid = null;
+  if (aiMid != null && declared != null) {
+    final lo = aiMid / clampRatio;
+    final hi = aiMid * clampRatio;
+    if (declared < lo) return lo;
+    if (declared > hi) return hi;
+    return declared;
+  }
+  return aiMid ?? declared;
 }
 
 /// exchanges follow the matching graph: `fromUser` is the BUYER and receives

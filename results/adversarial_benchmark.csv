@@ -1,0 +1,8 @@
+attack,metric,before,after,improved
+1_defector_steal_item,score_change_attacker / victim,"attacker=+0.0, victim=-3.0","attacker=-15.0, victim=+0.0",True
+2_reputation_farming_6_swaps,score_after_6_same_partner_swaps,100.0 (no ring flag),79.84 (rings_flagged=1),True
+3_colluding_value_inflation,detected_fairness_ratio,1.000 (shown as Fair),0.015 (blocked=True),True
+4_listing_spoof_reach_of_200,buyers_reached (honest/lint/pick/stuffed),33 / 33 / 33 / 76 (stress test baseline),35 / 0 / 0 / 0,True
+5_serial_ghosting_3_streaks,cumulative_penalty_3_ghosts,-9.0,-21.0,True
+6_prompt_injection_and_shopping_list,blocked (injection / shopping_list),False / False (stress test baseline),True / True,True
+7_bait_and_switch_listing_edit,tamper_detected_at_claim,False (status-only check),True,True

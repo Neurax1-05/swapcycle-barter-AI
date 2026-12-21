@@ -40,7 +40,123 @@ from matching_config import DEFAULT_RELIABILITY
 RELIABILITY = "reliability"
 WEEK = timedelta(days=7)
 
-TERMINAL_STATUSES = ("completed", "declined", "expired")
+TERMINAL_STATUSES = ("completed", "declined", "expired", "disputed")
+
+
+# ------------------------------------------------------------------
+# Reputation v2 helpers (P1.4 & P1.5: Beta score, anti-farming, rings)
+# ------------------------------------------------------------------
+
+def beta_score(successes, failures, prior_alpha=2.0, prior_beta=1.0):
+    """Bayesian Beta reputation mapped to 0..100.
+
+    Returns 100 * (successes + prior_alpha) / (successes + failures + prior_alpha + prior_beta).
+    New accounts (0, 0) start at 66.7, avoiding inflated 100s after a single swap.
+    """
+    s = max(0.0, float(successes))
+    f = max(0.0, float(failures))
+    total = s + f + prior_alpha + prior_beta
+    if total <= 0:
+        return 0.0
+    return 100.0 * (s + prior_alpha) / total
+
+
+def beta_no_show_prob(successes, failures, prior_alpha=2.0, prior_beta=1.0):
+    """Estimated no-show probability from Beta posterior mean."""
+    return max(0.04, min(0.95, 1.0 - beta_score(successes, failures, prior_alpha, prior_beta) / 100.0))
+
+
+def partner_credit(base_gain, prior_swaps_with_partner):
+    """Halve completion credit for each repeat swap with the same partner.
+
+    0 prior swaps -> full credit; 1 -> 50%; 2 -> 25%; 3 -> 12.5%, etc.
+    """
+    repeats = max(0, int(prior_swaps_with_partner))
+    return float(base_gain) / (2.0 ** repeats)
+
+
+def cap_weekly_gain(requested_gain, gained_this_week, weekly_cap=DEFAULT_RELIABILITY.weekly_completion_cap):
+    """Cap total completion reputation gained within a rolling 7-day window."""
+    if requested_gain <= 0:
+        return 0.0
+    remaining = max(0.0, float(weekly_cap) - max(0.0, float(gained_this_week)))
+    return min(float(requested_gain), remaining)
+
+
+def streak_ghost_penalty(streak, base_penalty=None, cap=None):
+    """Escalating ghost penalty: 3 -> 6 -> 12 (capped) for consecutive ghosts."""
+    base = abs(DEFAULT_RELIABILITY.ghost if base_penalty is None else float(base_penalty))
+    limit = abs(DEFAULT_RELIABILITY.ghost_streak_cap if cap is None else float(cap))
+    s = max(1, int(streak))
+    return -min(limit, base * (2 ** (s - 1)))
+
+
+def trust_tier(score, distinct_partners=0, cfg=DEFAULT_RELIABILITY):
+    """Coarse trust tier shown to users on the confirm screen."""
+    if score >= cfg.established_min_score and distinct_partners >= cfg.established_min_partners:
+        return "Established"
+    return "New"
+
+
+def detect_collusion_rings(completed_matches, min_swaps=3, min_internal_ratio=0.75):
+    """Flag dense user clusters that mostly trade with each other.
+
+    Examines completed match pairs; returns a list of dicts:
+    [{"members": [...], "internal_swaps": int, "external_swaps": int, "internal_ratio": float}].
+    """
+    from collections import Counter, defaultdict
+
+    adj = defaultdict(Counter)
+    for m in completed_matches:
+        if m.get("status") != "completed":
+            continue
+        cycle = sorted({str(u) for u in (m.get("cycle") or [])})
+        if len(cycle) < 2:
+            continue
+        for i in range(len(cycle)):
+            for j in range(i + 1, len(cycle)):
+                a, b = cycle[i], cycle[j]
+                adj[a][b] += 1
+                adj[b][a] += 1
+
+    # Connected components of edges with repeated swaps (>= 2)
+    repeat_adj = {
+        u: {v for v, c in nbrs.items() if c >= 2}
+        for u, nbrs in adj.items()
+    }
+    visited, rings = set(), []
+    for start in sorted(repeat_adj.keys()):
+        if start in visited or not repeat_adj[start]:
+            continue
+        comp, stack = set(), [start]
+        while stack:
+            u = stack.pop()
+            if u in visited:
+                continue
+            visited.add(u)
+            comp.add(u)
+            stack.extend(v for v in repeat_adj[u] if v not in visited)
+        if len(comp) < 2:
+            continue
+        internal, external = 0, 0
+        for u in comp:
+            for v, c in adj[u].items():
+                if v in comp:
+                    internal += c
+                else:
+                    external += c
+        internal //= 2  # undirected pairs counted twice
+        total = internal + external
+        if internal >= min_swaps and total > 0:
+            ratio = internal / total
+            if ratio >= min_internal_ratio:
+                rings.append({
+                    "members": sorted(comp),
+                    "internal_swaps": internal,
+                    "external_swaps": external,
+                    "internal_ratio": round(ratio, 3),
+                })
+    return rings
 
 
 # ------------------------------------------------------------------
@@ -103,27 +219,94 @@ def weekly_accrual(score, last, now, cfg=DEFAULT_RELIABILITY):
     return min(cfg.weekly_cap, score + weeks * cfg.weekly_gain), new_last
 
 
+def _mutual_link_incomplete(match):
+    """Return givers whose handover was NOT confirmed on a link where
+    the receiver didn't get their item (or the giver never tapped handed over).
+    """
+    exchanges = match.get("exchanges") or []
+    handovers = match.get("handovers")
+    if not isinstance(handovers, dict) or not exchanges:
+        return None
+    missing_givers = []
+    for e in exchanges:
+        if not isinstance(e, dict):
+            continue
+        giver = e.get("toUser")
+        if giver and handovers.get(giver) is not True and giver not in missing_givers:
+            missing_givers.append(giver)
+    return missing_givers
+
+
 def outcome_events(match, cfg=DEFAULT_RELIABILITY):
     """Score changes a finished match implies: [(uid, kind, delta), ...].
-    Pure; unknown or open statuses return []. A declined match with no
-    `declinedBy` (written before that field existed) blames nobody."""
+    Pure; unknown or open statuses return [].
+
+    P0.1 mutual handover & dispute protections:
+      * status == 'disputed': blames accused upstream giver(s) with
+        `misrepresentation` (-15), never the victim/reporter.
+      * status == 'declined' with a dispute active on another member:
+        does NOT penalize the victim who leaves the compromised match.
+      * status == 'completed': if `handovers` is tracked, credits a user only
+        when every link involving them has both handover AND receipt.
+      * status == 'expired' from 'confirmed': when `handovers` is tracked,
+        blames the giver who never handed over instead of blaming the victim
+        who never received!
+    """
     status = match.get("status")
     cycle = list(match.get("cycle") or [])
     confirmations = match.get("confirmations") or {}
 
+    if status == "disputed":
+        disputes = match.get("disputes") or {}
+        accused = set()
+        if isinstance(disputes, dict):
+            for info in disputes.values():
+                if isinstance(info, dict) and info.get("accusedUid") in cycle:
+                    accused.add(info["accusedUid"])
+        if not accused:
+            # Fallback: inspect exchanges where handover is missing.
+            missing = _mutual_link_incomplete(match) or []
+            accused.update(u for u in missing if u in cycle)
+        return [(u, "misrepresentation", cfg.misrepresentation) for u in sorted(accused)]
+
     if status == "completed":
+        handovers = match.get("handovers")
+        receipts = match.get("receipts") or {}
+        if isinstance(handovers, dict) and match.get("requireMutual"):
+            ok = [u for u in cycle if handovers.get(u) is True and receipts.get(u) is True]
+            if len(ok) != len(cycle):
+                return []
         return [(u, "completed", cfg.completion) for u in cycle]
 
     if status == "declined":
         decliner = match.get("declinedBy")
         if decliner not in cycle:
             return []
+        # P1.5: do not penalize a member who leaves because another member was reported.
+        disputes = match.get("disputes") or {}
+        if isinstance(disputes, dict) and any(
+            isinstance(info, dict) and info.get("accusedUid") not in (None, decliner)
+            for info in disputes.values()
+        ):
+            return []
         if confirmations.get(decliner) is True:
             return [(decliner, "flake", cfg.flake)]
         return [(decliner, "early_decline", cfg.early_decline)]
 
     if status == "expired" and match.get("expiredFrom") == "confirmed":
-        # Everyone confirmed; blame only those who never marked receipt.
+        # P0.1: when per-link handovers are tracked, blame givers who never
+        # handed over (defectors), NOT victims waiting for an item.
+        missing_givers = _mutual_link_incomplete(match)
+        if missing_givers is not None:
+            if missing_givers:
+                return [(u, "flake", cfg.flake) for u in missing_givers if u in cycle]
+            receipts = match.get("receipts") or {}
+            return [
+                (u, "ghost", cfg.ghost)
+                for u in cycle
+                if receipts.get(u) is not True
+            ]
+        # Legacy matches without `handovers`: keep prior behaviour.
         receipts = match.get("receipts") or {}
         return [
             (u, "ghost", cfg.ghost)
@@ -146,6 +329,7 @@ _COUNTER = {
     "early_decline": "earlyDeclines",
     "flake": "flakes",
     "ghost": "ghosts",
+    "misrepresentation": "misrepresentations",
 }
 
 

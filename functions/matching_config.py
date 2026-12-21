@@ -112,6 +112,16 @@ class ReliabilityConfig:
     # --- probation ---------------------------------------------------------
     probation_below: float = 40.0
     probation_partner_min: float = 80.0   # 2-cycles only, with such partners
+    # --- reputation v2 / anti-farming --------------------------------------
+    weekly_completion_cap: float = 10.0   # max completion points per week
+    ghost_streak_cap: float = 12.0        # escalating ghost penalty: 3, 6, 12
+    established_min_score: float = 75.0
+    established_min_partners: int = 3
+    confirm_window_hours: int = 6         # phase-1 "Are you in?" window
+    # --- value fairness guardrails -----------------------------------------
+    value_clamp_ratio: float = 1.5        # clamp user value to [AI/1.5, AI*1.5]
+    max_imbalance_ratio: float = 3.0      # hard-block cycles worse than 1:3
+    imbalance_penalty_weight: float = 0.5 # cost subtracted for uneven cycles
     # --- p(no-show) = floor + span * ((100 - s) / 100) ** exponent ---------
     p_floor: float = 0.04
     p_span: float = 0.60

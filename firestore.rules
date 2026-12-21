@@ -163,21 +163,42 @@ service cloud.firestore {
             || resource.data.get('expiresAt', null) == null
             || request.time < resource.data.expiresAt)
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['confirmations', 'receipts', 'status', 'declinedBy'])
+             .hasOnly(['confirmations', 'handovers', 'receipts', 'handoverProofs', 'disputes', 'status', 'declinedBy'])
         && request.resource.data.get('confirmations', {})
              .diff(resource.data.get('confirmations', {}))
+             .affectedKeys().hasOnly([request.auth.uid])
+        && request.resource.data.get('handovers', {})
+             .diff(resource.data.get('handovers', {}))
              .affectedKeys().hasOnly([request.auth.uid])
         && request.resource.data.get('receipts', {})
              .diff(resource.data.get('receipts', {}))
              .affectedKeys().hasOnly([request.auth.uid])
-        // Receipts can only be recorded once the trade is confirmed.
+        && request.resource.data.get('handoverProofs', {})
+             .diff(resource.data.get('handoverProofs', {}))
+             .affectedKeys().hasOnly([request.auth.uid])
+        && request.resource.data.get('disputes', {})
+             .diff(resource.data.get('disputes', {}))
+             .affectedKeys().hasOnly([request.auth.uid])
+        // Handovers, receipts, proofs & disputes can only be recorded once confirmed.
+        && (request.resource.data.get('handovers', {})
+              .diff(resource.data.get('handovers', {}))
+              .affectedKeys().size() == 0
+            || resource.data.get('status', 'pending') == 'confirmed')
         && (request.resource.data.get('receipts', {})
               .diff(resource.data.get('receipts', {}))
               .affectedKeys().size() == 0
             || resource.data.get('status', 'pending') == 'confirmed')
+        && (request.resource.data.get('handoverProofs', {})
+              .diff(resource.data.get('handoverProofs', {}))
+              .affectedKeys().size() == 0
+            || resource.data.get('status', 'pending') == 'confirmed')
+        && (request.resource.data.get('disputes', {})
+              .diff(resource.data.get('disputes', {}))
+              .affectedKeys().size() == 0
+            || resource.data.get('status', 'pending') == 'confirmed')
         // Only forward transitions: pending -> confirmed|declined and
-        // confirmed -> completed|declined. A match can never go back to
-        // 'pending', and a client cannot skip a step.
+        // confirmed -> completed|declined|disputed. A match can never go back
+        // to 'pending', and a client cannot skip a step.
         && (request.resource.data.get('status', 'pending')
               == resource.data.get('status', 'pending')
             || (resource.data.get('status', 'pending') == 'pending'
@@ -185,13 +206,18 @@ service cloud.firestore {
                      in ['confirmed', 'declined'])
             || (resource.data.get('status', 'pending') == 'confirmed'
                 && request.resource.data.get('status', 'pending')
-                     in ['completed', 'declined']))
-        // A confirmation / receipt can only ever be the boolean true.
+                     in ['completed', 'declined', 'disputed']))
+        // A confirmation / handover / receipt can only ever be boolean true.
         && request.resource.data.get('confirmations', {}).values().hasOnly([true])
+        && request.resource.data.get('handovers', {}).values().hasOnly([true])
         && request.resource.data.get('receipts', {}).values().hasOnly([true])
+        // A dispute must freeze the match to 'disputed'.
+        && (request.resource.data.get('disputes', {})
+              .diff(resource.data.get('disputes', {}))
+              .affectedKeys().size() == 0
+            || request.resource.data.get('status', 'pending') == 'disputed')
         // declinedBy is optional, but if present it must be the decliner
-        // themselves and only together with status 'declined'. The backend
-        // uses it so the decliner is not offered the same swap again.
+        // themselves and only together with status 'declined'.
         && (request.resource.data.get('declinedBy', null) == null
             || (request.resource.data.declinedBy == request.auth.uid
                 && request.resource.data.get('status', 'pending') == 'declined'))
@@ -201,10 +227,29 @@ service cloud.firestore {
         && (request.resource.data.get('status', 'pending') != 'confirmed'
             || request.resource.data.get('confirmations', {}).keys()
                  .hasAll(request.resource.data.cycle))
+        // P0.1: if `requireMutual` is true on the match, BOTH handovers and
+        // receipts must be complete before status can become 'completed'.
         && (request.resource.data.get('status', 'pending') != 'completed'
             || (resource.data.get('status', 'pending') == 'confirmed'
                 && request.resource.data.get('receipts', {}).keys()
-                     .hasAll(request.resource.data.cycle)));
+                     .hasAll(request.resource.data.cycle)
+                && (!resource.data.get('requireMutual', false)
+                    || request.resource.data.get('handovers', {}).keys()
+                         .hasAll(request.resource.data.cycle))));
+
+      // =========================
+      // PRIVATE PER-LINK HANDOVER QR CODES
+      // Path: matches/{matchId}/handoverCodes/{giverUid}
+      // Only the giver may read their own one-time handover code (never the
+      // receiver), so the receiver must physically scan it at handover.
+      // Written strictly by the backend Admin SDK.
+      // =========================
+      match /handoverCodes/{giverUid} {
+        allow read: if isQiuUser()
+          && request.auth.uid == giverUid
+          && request.auth.uid in get(/databases/$(database)/documents/matches/$(matchId)).data.cycle;
+        allow write: if false;
+      }
 
       // =========================
       // PRIVATE 1-TO-1 CHATS
@@ -334,6 +379,8 @@ service cloud.firestore {
     function validProfile(d) {
       return d.get('displayName', '') is string
         && d.get('displayName', '').size() <= 100
+        // P2.9: block obvious QIU Admin / official staff impersonation.
+        && !d.get('displayName', '').lower().matches('.*(qiu[ ]*admin|swapcycle[ ]*admin|official[ ]*admin|moderator).*')
         && d.get('photoUrl', '') is string
         && d.get('photoUrl', '').size() <= 500
         // Google profile photos only: stops people planting tracking URLs

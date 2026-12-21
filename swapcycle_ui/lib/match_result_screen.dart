@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import 'chat_screen.dart';
 import 'fairness_badge.dart';
+import 'handover_qr.dart';
 import 'main.dart' show Listing;
 import 'profile_screen.dart';
 import 'review_widgets.dart';
@@ -267,8 +268,187 @@ class _MatchCardState extends State<MatchCard> {
     }
   }
 
-  // "I received my item": same all-or-nothing idea. The match becomes
-  // 'completed' once every person in the cycle has marked receipt.
+  // P0.1: Giver opens their private per-link handover QR code from Firestore.
+  Future<void> _showHandoverQr() async {
+    try {
+      final snap = await _matchRef.collection('handoverCodes').doc(_myUid).get();
+      if (!snap.exists || snap.data() == null) {
+        _snack('No handover QR generated for this swap yet.');
+        return;
+      }
+      final data = snap.data()!;
+      final payload = HandoverQrPayload(
+        matchId: widget.matchId,
+        giverUid: _myUid,
+        receiverUid: data['receiverUid'] as String? ?? (_receiverUid ?? ''),
+        listingId: data['listingId'] as String? ?? '',
+        nonce: data['nonce'] as String? ?? '',
+      );
+      final shortCode = data['shortCode'] as String? ?? '';
+      final target = _receiverUid ?? _giverUid;
+      final receiverName =
+          target == null ? 'your swap partner' : _nameOf(target);
+      if (!mounted) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => ShowHandoverQrSheet(
+          qrData: payload.encode(),
+          shortCode: shortCode,
+          receiverName: receiverName,
+          itemName: 'your item',
+        ),
+      );
+    } catch (e) {
+      _snack('Could not load handover QR: $e');
+    }
+  }
+
+  // P0.1: Receiver scans the giver's per-link QR (or enters backup code)
+  // and stores handoverProofs[myUid] alongside receipts[myUid]: true.
+  Future<void> _scanHandoverQr() async {
+    final giver = _giverUid;
+    final listingId = _myExchange?['listingId'] as String? ?? '';
+    if (giver == null || listingId.isEmpty) {
+      _snack('Swap link details are missing.');
+      return;
+    }
+    final result = await Navigator.push<HandoverScanResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ScanHandoverQrScreen(
+          matchId: widget.matchId,
+          giverUid: giver,
+          receiverUid: _myUid,
+          listingId: listingId,
+          giverName: _nameOf(giver),
+        ),
+      ),
+    );
+    if (result == null) return;
+
+    try {
+      await FirebaseFirestore.instance.runTransaction((tx) async {
+        final snap = await tx.get(_matchRef);
+        final data = snap.data()!;
+        final cycle = List<String>.from(data['cycle'] ?? []);
+        final handovers = Map<String, dynamic>.from(data['handovers'] ?? {});
+        final rec = Map<String, dynamic>.from(data['receipts'] ?? {});
+        final requireMutual = data['requireMutual'] == true;
+        rec[_myUid] = true;
+        final everyoneReceived = cycle.every((u) => rec[u] == true);
+        final everyoneHanded = cycle.every((u) => handovers[u] == true);
+        final complete =
+            everyoneReceived && (!requireMutual || everyoneHanded);
+        tx.update(_matchRef, {
+          'receipts.$_myUid': true,
+          'handoverProofs.$_myUid': {
+            'method': result.method,
+            'proof': result.proof,
+            'giverUid': giver,
+            'listingId': listingId,
+          },
+          if (complete) 'status': 'completed',
+        });
+      });
+      _snack('Handover verified via ${result.method == 'qr' ? 'QR scan' : 'backup code'}!');
+    } catch (e) {
+      _snack('Could not save handover proof: $e');
+    }
+  }
+
+  // P0.1: giver confirms they handed over their item.
+  Future<void> _markHandedOver() async {
+    final target = _receiverUid ?? _giverUid;
+    final to = target == null ? 'your swap partner' : _nameOf(target);
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm handover'),
+        content: Text('Did you physically hand over your item to $to? '
+            'Both sides must confirm before the swap completes.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Not yet'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Yes, handed over'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    try {
+      await FirebaseFirestore.instance.runTransaction((tx) async {
+        final snap = await tx.get(_matchRef);
+        final data = snap.data()!;
+        final cycle = List<String>.from(data['cycle'] ?? []);
+        final handovers = Map<String, dynamic>.from(data['handovers'] ?? {});
+        final rec = Map<String, dynamic>.from(data['receipts'] ?? {});
+        final requireMutual = data['requireMutual'] == true;
+        handovers[_myUid] = true;
+        final everyoneReceived = cycle.every((u) => rec[u] == true);
+        final everyoneHanded = cycle.every((u) => handovers[u] == true);
+        final complete =
+            everyoneReceived && (!requireMutual || everyoneHanded);
+        tx.update(_matchRef, {
+          'handovers.$_myUid': true,
+          if (complete) 'status': 'completed',
+        });
+      });
+    } catch (e) {
+      _snack('Could not save handover: $e');
+    }
+  }
+
+  // P0.1: victim reports they did not receive their item; freezes match.
+  Future<void> _reportNotReceived() async {
+    final giver = _giverUid;
+    final from = giver == null ? 'your swap partner' : _nameOf(giver);
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Didn\'t receive item?'),
+        content: Text(
+          'This freezes the swap and flags $from for review. '
+          'You will not be penalised for reporting a missed handover.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Report & freeze swap'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    try {
+      await _matchRef.update({
+        'status': 'disputed',
+        'disputes.$_myUid': {
+          'accusedUid': giver,
+          'reason': 'not_received',
+          'reportedAt': FieldValue.serverTimestamp(),
+        },
+      });
+    } catch (e) {
+      _snack('Could not submit report: $e');
+    }
+  }
+
+  // "I received my item": all-or-nothing. If `requireMutual` is true, both
+  // handovers and receipts are required before status flips to 'completed'.
   Future<void> _markReceived() async {
     final giver = _giverUid;
     final item = _receivedItem ?? 'your item';
@@ -299,12 +479,17 @@ class _MatchCardState extends State<MatchCard> {
         final snap = await tx.get(_matchRef);
         final data = snap.data()!;
         final cycle = List<String>.from(data['cycle'] ?? []);
+        final handovers = Map<String, dynamic>.from(data['handovers'] ?? {});
         final rec = Map<String, dynamic>.from(data['receipts'] ?? {});
+        final requireMutual = data['requireMutual'] == true;
         rec[_myUid] = true;
-        final everyoneIn = cycle.every((u) => rec[u] == true);
+        final everyoneReceived = cycle.every((u) => rec[u] == true);
+        final everyoneHanded = cycle.every((u) => handovers[u] == true);
+        final complete =
+            everyoneReceived && (!requireMutual || everyoneHanded);
         tx.update(_matchRef, {
           'receipts.$_myUid': true,
-          if (everyoneIn) 'status': 'completed',
+          if (complete) 'status': 'completed',
         });
       });
     } catch (e) {
@@ -334,6 +519,11 @@ class _MatchCardState extends State<MatchCard> {
         Map<String, dynamic>.from(widget.data['confirmations'] as Map? ?? {});
     final confirmedCount = _cycle.where((u) => conf[u] == true).length;
     final iConfirmed = conf[_myUid] == true;
+
+    final handovers =
+        Map<String, dynamic>.from(widget.data['handovers'] as Map? ?? {});
+    final handedCount = _cycle.where((u) => handovers[u] == true).length;
+    final iHandedOver = handovers[_myUid] == true;
 
     final receipts =
         Map<String, dynamic>.from(widget.data['receipts'] as Map? ?? {});
@@ -565,20 +755,57 @@ class _MatchCardState extends State<MatchCard> {
                   giverName: _nameOf(receiver),
                 ),
               ],
+            ] else if (status == 'disputed') ...[
+              const Text(
+                'Swap frozen: a participant reported a missed handover.',
+                style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'The administrator will review this dispute. Reporters are '
+                'not penalised.',
+              ),
             ] else if (status == 'confirmed') ...[
               const Text(
-                'Everyone confirmed. Arrange your swaps in chat.',
+                'Everyone confirmed. Meet at a safe campus spot to swap.',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 8),
-              Text('$receivedCount of ${_cycle.length} received'),
-              const SizedBox(height: 4),
-              Align(
-                alignment: Alignment.centerRight,
-                child: ElevatedButton(
-                  onPressed: iReceived ? null : _markReceived,
-                  child: Text(iReceived ? 'Received' : 'I received my item'),
-                ),
+              Text(
+                '$handedCount of ${_cycle.length} handed over  •  '
+                '$receivedCount of ${_cycle.length} received',
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.end,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: iHandedOver ? null : _showHandoverQr,
+                    icon: const Icon(Icons.qr_code_2, size: 18),
+                    label: const Text('Show handover QR'),
+                  ),
+                  FilledButton.icon(
+                    onPressed: iReceived ? null : _scanHandoverQr,
+                    icon: const Icon(Icons.qr_code_scanner, size: 18),
+                    label: Text(iReceived ? 'Verified' : 'Scan QR to receive'),
+                  ),
+                  TextButton.icon(
+                    onPressed: iReceived ? null : _reportNotReceived,
+                    icon: const Icon(Icons.flag_outlined, size: 18),
+                    style: TextButton.styleFrom(foregroundColor: Colors.red),
+                    label: const Text('Didn\'t receive item'),
+                  ),
+                  OutlinedButton(
+                    onPressed: iHandedOver ? null : _markHandedOver,
+                    child: Text(iHandedOver ? 'Handed over' : 'I handed over'),
+                  ),
+                  ElevatedButton(
+                    onPressed: iReceived ? null : _markReceived,
+                    child: Text(iReceived ? 'Received' : 'I received my item'),
+                  ),
+                ],
               ),
             ] else if (status == 'declined')
               const Text('This trade was declined.')
